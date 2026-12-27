@@ -796,6 +796,19 @@ impl fmt::Debug for Registry {
 pub(crate) const SESSION_KEY: &str = "_auth.web";
 
 impl Registry {
+    /// Whether personal access tokens are enabled on this application.
+    #[must_use]
+    pub fn has_tokens(&self) -> bool {
+        #[cfg(feature = "database")]
+        {
+            self.tokens.is_some()
+        }
+        #[cfg(not(feature = "database"))]
+        {
+            false
+        }
+    }
+
     async fn of(request: &Request) -> Result<Arc<Self>> {
         services(&request.parts().extensions)?.resolve::<Self>().await
     }

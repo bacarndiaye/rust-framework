@@ -79,10 +79,13 @@ impl Parse for Response {
             Some(ty)
         };
 
+        let description = input.parse()?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+
         Ok(Self {
             status,
             body,
-            description: input.parse()?,
+            description,
         })
     }
 }

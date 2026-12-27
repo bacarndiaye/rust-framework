@@ -96,7 +96,7 @@ pub struct Authenticate;
 impl Middleware for Authenticate {
     fn __security(&self) -> Option<SecurityRequirement> {
         Some(SecurityRequirement {
-            alternatives: vec![SecurityScheme::Session],
+            alternatives: vec![SecurityScheme::Default],
             optional: false,
         })
     }

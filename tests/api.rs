@@ -310,3 +310,151 @@ async fn invalid_examples_fail_export() {
         json!({"title": "Atlas"})
     );
 }
+
+#[cfg(feature = "database")]
+#[tokio::test]
+async fn personal_access_tokens_and_scopes_describe_bearer_auth_and_403() {
+    use laravel::auth::{Authenticate, RequireScopes, UserProvider};
+
+    struct Users;
+
+    impl UserProvider for Users {
+        type User = User;
+
+        async fn find(&self, _id: &i64) -> laravel::Result<Option<User>> {
+            Ok(None)
+        }
+
+        async fn find_for_login(&self, _email: &str) -> laravel::Result<Option<User>> {
+            Ok(None)
+        }
+
+        async fn update_password(&self, _user: &User, _hash: &PasswordHash) -> laravel::Result<()> {
+            Ok(())
+        }
+
+        async fn update_remember_token(&self, _user: &User, _token: &str) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[laravel::endpoint]
+    async fn token_only() -> NoContent {
+        NoContent
+    }
+
+    #[laravel::endpoint]
+    async fn scoped_all() -> NoContent {
+        NoContent
+    }
+
+    /// Update a project
+    ///
+    /// Changes project settings.
+    #[laravel::endpoint(response(403, "Not allowed to edit this project."))]
+    async fn scoped_any() -> NoContent {
+        NoContent
+    }
+
+    #[laravel::endpoint]
+    async fn web_only() -> NoContent {
+        NoContent
+    }
+
+    let tokens_app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_auth(|auth, _| {
+            auth.session::<Users>();
+            auth.tokens();
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.middleware(Authenticate).group(|route| {
+                    route.get("/projects", token_only);
+                    route
+                        .get("/projects/read", scoped_all)
+                        .middleware(RequireScopes::all(["projects:read"]));
+                });
+                route
+                    .patch("/projects/{project}", scoped_any)
+                    .middleware(RequireScopes::any(["projects:read", "projects:write"]));
+            });
+            routing.web(|route| {
+                route.get("/dashboard", web_only).middleware(Authenticate);
+            });
+        })
+        .create();
+
+    let spec = tokens_app.scope(async || document()).await.unwrap();
+    assert_eq!(
+        spec["components"]["securitySchemes"]["bearer"],
+        json!({"type": "http", "scheme": "bearer"})
+    );
+    let list = &spec["paths"]["/api/projects"]["get"];
+    assert_eq!(list["security"], json!([{"bearer": []}]));
+    assert!(list["responses"].get("401").is_some());
+    assert!(list["responses"].get("403").is_none());
+
+    let read = &spec["paths"]["/api/projects/read"]["get"];
+    assert_eq!(read["security"], json!([{"bearer": []}]));
+    assert_eq!(read["description"], "Requires token scope: `projects:read`.");
+    assert_eq!(read["responses"]["403"]["description"], "Invalid scope provided.");
+
+    let edit = &spec["paths"]["/api/projects/{project}"]["patch"];
+    assert_eq!(edit["security"], json!([{"bearer": []}]));
+    assert!(edit["responses"].get("401").is_some());
+    assert_eq!(
+        edit["responses"]["403"]["description"],
+        "Not allowed to edit this project."
+    );
+    assert_eq!(
+        edit["description"],
+        "Changes project settings.\n\nRequires one of these token scopes: `projects:read`, `projects:write`."
+    );
+
+    let web = &spec["paths"]["/dashboard"]["get"];
+    assert_eq!(web["security"], json!([{"session": []}]));
+
+    let stateful_tokens_app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_auth(|auth, _| {
+            auth.session::<Users>();
+            auth.tokens();
+        })
+        .with_middleware(|middleware, _| {
+            middleware.stateful_api();
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/projects", token_only).middleware(Authenticate);
+            });
+        })
+        .create();
+
+    let spec = stateful_tokens_app.scope(async || document()).await.unwrap();
+    assert_eq!(
+        spec["paths"]["/api/projects"]["get"]["security"],
+        json!([{"bearer": []}, {"session": []}])
+    );
+
+    let stateful_only_app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_auth(|auth, _| {
+            auth.session::<Users>();
+        })
+        .with_middleware(|middleware, _| {
+            middleware.stateful_api();
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/projects", token_only).middleware(Authenticate);
+            });
+        })
+        .create();
+
+    let spec = stateful_only_app.scope(async || document()).await.unwrap();
+    assert_eq!(
+        spec["paths"]["/api/projects"]["get"]["security"],
+        json!([{"session": []}])
+    );
+}

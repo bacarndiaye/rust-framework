@@ -29,7 +29,7 @@ use crate::context::{Context, Internals, RouteDetails};
 use crate::error::{Error, Result, abort};
 use crate::head::Head;
 use crate::http::middleware::limits::{self, Limits, RouteLimits};
-use crate::http::{MiddlewareConfig, MiddlewareGroup, SecurityRequirement, call_next};
+use crate::http::{MiddlewareConfig, MiddlewareGroup, ScopeRequirement, SecurityRequirement, call_next};
 
 /// The middleware group a route file's routes belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,15 @@ pub struct RouteInfo {
     #[serde(skip)]
     explicit_methods: Vec<Method>,
     #[serde(skip)]
+    group: Option<Group>,
+    #[serde(skip)]
+    stateful_api: bool,
+    #[serde(skip)]
+    middleware_ids: Vec<TypeId>,
+    #[serde(skip)]
     security: Vec<SecurityRequirement>,
+    #[serde(skip)]
+    scopes: Vec<ScopeRequirement>,
 }
 
 /// The registered route behind the display values in `route:list`.
@@ -196,8 +204,20 @@ pub trait RouteInfoInternals {
     /// The path parameters in URI order, excluding domain parameters.
     fn placeholders(&self) -> impl Iterator<Item = Placeholder<'_>>;
 
+    /// The route's middleware group (`web`, `api`, or ungrouped).
+    fn group(&self) -> Option<Group>;
+
+    /// Whether `stateful_api()` is enabled on this `api` route.
+    fn stateful_api(&self) -> bool;
+
+    /// The `TypeId`s of middleware the request passes through, outermost first.
+    fn middleware_ids(&self) -> &[TypeId];
+
     /// Each authentication middleware the request passes through, outermost first.
     fn security(&self) -> &[SecurityRequirement];
+
+    /// Each token scope requirement the request passes through, outermost first.
+    fn scopes(&self) -> &[ScopeRequirement];
 }
 
 impl RouteInfoInternals for RouteInfo {
@@ -228,8 +248,24 @@ impl RouteInfoInternals for RouteInfo {
         placeholders(&self.uri)
     }
 
+    fn group(&self) -> Option<Group> {
+        self.group
+    }
+
+    fn stateful_api(&self) -> bool {
+        self.stateful_api
+    }
+
+    fn middleware_ids(&self) -> &[TypeId] {
+        &self.middleware_ids
+    }
+
     fn security(&self) -> &[SecurityRequirement] {
         &self.security
+    }
+
+    fn scopes(&self) -> &[ScopeRequirement] {
+        &self.scopes
     }
 }
 
@@ -292,11 +328,25 @@ impl RouteTable {
                 .collect(),
             handler_id: route.target.handler(),
             explicit_methods: route.methods.clone(),
+            group: route.group,
+            stateful_api: route.group == Some(Group::Api) && middleware.stateful_api.is_some(),
+            middleware_ids: middleware
+                .global
+                .type_ids()
+                .chain(group_middleware.type_ids())
+                .chain(route.middleware.type_ids())
+                .collect(),
             security: middleware
                 .global
                 .security()
                 .chain(group_middleware.security())
                 .chain(route.middleware.security())
+                .collect(),
+            scopes: middleware
+                .global
+                .scopes()
+                .chain(group_middleware.scopes())
+                .chain(route.middleware.scopes())
                 .collect(),
         };
 

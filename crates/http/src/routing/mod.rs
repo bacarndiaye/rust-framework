@@ -49,7 +49,7 @@ pub use self::router::{Route, RouteGroup, Router};
 #[doc(hidden)]
 pub use self::table::Group;
 pub use self::table::{CurrentRoute, RouteInfo, RouteInfoInternals, RouteTable};
-pub use crate::http::{SecurityRequirement, SecurityScheme};
+pub use crate::http::{ScopeRequirement, SecurityRequirement, SecurityScheme};
 
 /// Register a module of handlers as a resource, such as `resource!(photos)`.
 ///

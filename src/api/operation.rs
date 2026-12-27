@@ -126,7 +126,12 @@ impl<'a> Operation<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, docs: &[&str], security: &mut Security) -> Result<(String, Value)> {
+    pub(super) fn finish(
+        mut self,
+        docs: &[&str],
+        security: &mut Security,
+        tokens_enabled: bool,
+    ) -> Result<(String, Value)> {
         let docs = docs
             .iter()
             .map(|line| line.strip_prefix(' ').unwrap_or(line))
@@ -139,11 +144,18 @@ impl<'a> Operation<'a> {
         } else {
             summary.replace('\n', " ")
         });
+        let mut description = description.trim().to_owned();
+        if let Some(scopes) = super::security::scope_notes(self.route.scopes()) {
+            if !description.is_empty() {
+                description.push_str("\n\n");
+            }
+            description.push_str(&scopes);
+        }
         if !description.is_empty() {
-            spec["description"] = Value::String(description.trim().to_owned());
+            spec["description"] = Value::String(description);
         }
 
-        let options = security.requirements(self.route.security(), self.authenticated)?;
+        let options = security.requirements(self.route, self.authenticated, tokens_enabled)?;
         if !options.is_empty() {
             if !options.iter().any(|o| o == &json!({})) {
                 self.responses
@@ -151,6 +163,11 @@ impl<'a> Operation<'a> {
                     .or_insert_with(|| json!({"description": "Unauthenticated"}));
             }
             spec["security"] = Value::Array(options);
+        }
+        if !self.route.scopes().is_empty() {
+            self.responses
+                .entry("403")
+                .or_insert_with(|| json!({"description": "Invalid scope provided."}));
         }
 
         let mut parameters = Vec::new();

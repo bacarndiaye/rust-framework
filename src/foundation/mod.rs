@@ -1120,6 +1120,7 @@ fn register(
         .map_err(StartupError::Auth)?;
     let auth_pages = auth.pages;
     let auth = Arc::new(auth);
+    registrar.part(Arc::clone(&auth));
     registrar.instance_as::<dyn crate::http::identity::Identify>(Arc::clone(&auth) as _);
     registrar.instance_as(auth);
     #[cfg(feature = "database")]

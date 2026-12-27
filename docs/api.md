@@ -163,7 +163,29 @@ If the client sends malformed JSON, Laravel returns a `400` response. If the JSO
 <a name="authenticating-requests"></a>
 ## Authenticating requests
 
-To accept API tokens, define a [request guard](authentication.md#request-guards) and annotate its `RequestGuard` implementation with `#[laravel::security(bearer)]` so the API explorer sends the token in the `Authorization` header:
+When you enable [personal access tokens](api-authentication.md) with `auth.tokens()` and protect routes in `src/routes/api.rs` with `Authenticate`, Laravel documents those routes as bearer token endpoints automatically. Here, all three project handlers require a token, and `index` also checks for the `projects:read` scope:
+
+```rust
+use laravel::auth::{Authenticate, RequireScopes};
+use laravel::prelude::*;
+
+use crate::http::handlers::projects;
+
+pub fn routes(route: &mut Router) {
+    route.middleware(Authenticate).group(|route| {
+        route
+            .get("/projects", projects::index)
+            .middleware(RequireScopes::all(["projects:read"]));
+
+        route.get("/projects/{project}", projects::show);
+        route.post("/projects", projects::store);
+    });
+}
+```
+
+When a client omits the bearer token or sends an invalid one, `Authenticate` returns a `401` response. If you also enable `stateful_api()` for a [single-page app](api-authentication.md#single-page-apps), Laravel lists both bearer tokens and the session cookie as alternatives. Attaching `RequireScopes::all` or `RequireScopes::any` adds a `403` response and notes the required scopes in the endpoint's description.
+
+If you use a custom [request guard](authentication.md#request-guards) with `Authenticate::via`, annotate its `RequestGuard` implementation with `#[laravel::security(bearer)]` so the API explorer sends the token in the `Authorization` header:
 
 ```rust
 use laravel::auth::RequestGuard;
@@ -174,27 +196,7 @@ impl RequestGuard for ApiTokens {
 }
 ```
 
-If your guard reads an API key from a custom header instead, use `#[laravel::security(api_key, header = "X-API-Key")]`.
-
-The attribute only describes how clients send a credential; to require it on your routes, attach the guard with `Authenticate::via`. Here, all three project handlers in `src/http/handlers/projects.rs` receive the user that `ApiTokens` finds:
-
-```rust
-use laravel::auth::Authenticate;
-use laravel::prelude::*;
-
-use crate::http::guards::ApiTokens;
-use crate::http::handlers::projects;
-
-pub fn routes(route: &mut Router) {
-    route.middleware(Authenticate::via::<ApiTokens>()).group(|route| {
-        route.get("/projects", projects::index);
-        route.get("/projects/{project}", projects::show);
-        route.post("/projects", projects::store);
-    });
-}
-```
-
-When a client omits the bearer token or sends an invalid one, `Authenticate` returns a `401` response. If you accept [more than one guard](authentication.md#fallback-guards), annotate each one and Laravel will list them as alternatives in the reference. When you use `.optional()`, remember that a handler asking for `Authenticated<User>` still requires a user.
+If your guard reads an API key from a custom header instead, use `#[laravel::security(api_key, header = "X-API-Key")]`. The attribute only describes how clients send a credential; attach the guard with `Authenticate::via::<ApiTokens>()` to require it on your routes. If you accept [more than one guard](authentication.md#fallback-guards), annotate each one and Laravel will list them as alternatives in the reference. When you use `.optional()`, remember that a handler asking for `Authenticated<User>` still requires a user.
 
 <a name="listing-resources"></a>
 ## Listing resources

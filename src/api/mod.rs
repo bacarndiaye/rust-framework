@@ -44,6 +44,7 @@ pub mod __private {
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -80,7 +81,11 @@ pub fn document() -> Result<Value> {
         .into_iter()
         .map(|endpoint| ((endpoint.handler)(), endpoint))
         .collect();
-    let mut document = Document::default();
+    let tokens_enabled = context.part::<Arc<crate::auth::Registry>>().has_tokens();
+    let mut document = Document {
+        tokens_enabled,
+        ..Document::default()
+    };
 
     for route in context.part::<RouteTable>().iter() {
         if let Some(endpoint) = route.handler_id().and_then(|id| endpoints.get(&id)) {
@@ -111,6 +116,7 @@ struct Document {
     ids: HashSet<String>,
     schemas: Schemas,
     security: Security,
+    tokens_enabled: bool,
 }
 
 impl Document {
@@ -118,7 +124,7 @@ impl Document {
         self.schemas.expanded = None;
         let mut operation = Operation::new(route, &mut self.schemas);
         (endpoint.describe)(&mut operation)?;
-        let (id, mut spec) = operation.finish(endpoint.docs, &mut self.security)?;
+        let (id, mut spec) = operation.finish(endpoint.docs, &mut self.security, self.tokens_enabled)?;
         let template = route.path_template();
         let mut path = template.as_str();
         let optional = route.placeholders().filter(|p| p.optional).count();

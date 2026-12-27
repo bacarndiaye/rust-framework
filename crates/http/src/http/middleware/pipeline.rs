@@ -65,6 +65,11 @@ pub trait Middleware: Send + Sync + 'static {
     fn __security(&self) -> Option<SecurityRequirement> {
         None
     }
+
+    #[doc(hidden)]
+    fn __scopes(&self) -> Option<ScopeRequirement> {
+        None
+    }
 }
 
 /// The credentials one authentication middleware accepts, in the order it tries them.
@@ -73,6 +78,13 @@ pub struct SecurityRequirement {
     pub alternatives: Vec<SecurityScheme>,
     /// Whether a guest may continue when none of the guards authenticate the request.
     pub optional: bool,
+}
+
+/// Token scopes required by a middleware such as [`RequireScopes`](crate::auth::RequireScopes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRequirement {
+    All(Vec<String>),
+    Any(Vec<String>),
 }
 
 /// How the client sends a credential to a guard.
@@ -85,6 +97,8 @@ pub enum SecurityScheme {
         name: &'static str,
         header: &'static str,
     },
+    /// The application's default authentication guard (session cookies, personal access tokens, or both).
+    Default,
     Session,
     /// The guard's type name for diagnostics when the guard has no description.
     Unknown(&'static str),
@@ -197,6 +211,10 @@ trait Chained: Send + Sync {
         None
     }
 
+    fn scopes(&self) -> Option<ScopeRequirement> {
+        None
+    }
+
     /// Fast synchronous step used by [`ChainService`] for built-in global middleware to avoid
     /// per-middleware `BoxFuture` allocations and `Request::from_http` round-trips.
     fn try_sync(&self, request: axum::extract::Request, _can_skip_empty: bool) -> SyncStep {
@@ -273,6 +291,10 @@ struct Erased<M>(Arc<M>);
 impl<M: Middleware> Chained for Erased<M> {
     fn security(&self) -> Option<SecurityRequirement> {
         self.0.__security()
+    }
+
+    fn scopes(&self) -> Option<ScopeRequirement> {
+        self.0.__scopes()
     }
 
     fn call(&self, request: Request, next: Next) -> BoxFuture<'static, axum::response::Response> {
@@ -748,9 +770,20 @@ impl MiddlewareGroup {
         self.entries.iter().map(|entry| entry.name)
     }
 
+    pub(crate) fn type_ids(&self) -> impl Iterator<Item = TypeId> + '_ {
+        self.entries.iter().flat_map(|entry| entry.ids.iter().copied())
+    }
+
     pub(crate) fn security(&self) -> impl Iterator<Item = SecurityRequirement> {
         self.entries.iter().filter_map(|entry| match &entry.router {
             ApplyToRouter::Middleware(middleware) => middleware.security(),
+            ApplyToRouter::Layer(_) => None,
+        })
+    }
+
+    pub(crate) fn scopes(&self) -> impl Iterator<Item = ScopeRequirement> {
+        self.entries.iter().filter_map(|entry| match &entry.router {
+            ApplyToRouter::Middleware(middleware) => middleware.scopes(),
             ApplyToRouter::Layer(_) => None,
         })
     }

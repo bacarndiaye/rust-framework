@@ -36,7 +36,7 @@ pub use self::middleware::pipeline::shared;
 pub use self::middleware::pipeline::{__MiddlewareResult, __extract};
 pub use self::middleware::pipeline::{
     Around, AroundLayer, AroundService, ChainLayer, MiddlewareConfigInternals, MiddlewareGroupInternals,
-    SecurityRequirement, SecurityScheme, call_next,
+    ScopeRequirement, SecurityRequirement, SecurityScheme, call_next,
 };
 pub use self::middleware::pipeline::{
     IntoMiddleware, Layer, Middleware, MiddlewareConfig, MiddlewareGroup, Next, layer,
