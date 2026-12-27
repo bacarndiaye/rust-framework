@@ -443,26 +443,23 @@ impl RequestState {
 
     /// The input the request's form was validated from, which a failed validation flashes.
     pub fn form_input(&self) -> Option<FormMap> {
-        let input = self
-            .cold
-            .get()?
-            .input
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let input = self.form_providers()?;
         Some((input.make)())
     }
 
     /// The request's submitted `_form` field, read without converting the whole body to JSON.
     pub fn submitted_form(&self) -> Option<String> {
-        let input = self
-            .cold
+        let input = self.form_providers()?;
+        (input.submitted_form)()
+    }
+
+    fn form_providers(&self) -> Option<Arc<FormInput>> {
+        self.cold
             .get()?
             .input
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        (input.submitted_form)()
+            .clone()
     }
 
     /// Register lazy providers for the request's submitted `_form` name and flashable form input.
@@ -493,6 +490,16 @@ impl RequestState {
 }
 
 impl Context {
+    fn from_parts(app: Arc<App>, request: Option<RequestState>, parent: Option<Arc<State>>, finish: Finish) -> Self {
+        Self::from_state(Arc::new(State {
+            app,
+            cold: OnceLock::new(),
+            request,
+            parent,
+            finish,
+        }))
+    }
+
     fn from_state(state: Arc<State>) -> Self {
         Self {
             state,
@@ -794,23 +801,11 @@ pub trait Internals: Sized {
 
 impl Internals for Context {
     fn new(app: Arc<App>, request: Option<RequestState>) -> Self {
-        Self::from_state(Arc::new(State {
-            app,
-            cold: OnceLock::new(),
-            request,
-            parent: None,
-            finish: Finish::open(),
-        }))
+        Self::from_parts(app, request, None, Finish::open())
     }
 
     fn unowned(app: Arc<App>) -> Self {
-        Self::from_state(Arc::new(State {
-            app,
-            cold: OnceLock::new(),
-            request: None,
-            parent: None,
-            finish: Finish::unowned(),
-        }))
+        Self::from_parts(app, None, None, Finish::unowned())
     }
 
     fn with_own_finish(mut self) -> Self {
@@ -862,13 +857,12 @@ impl Internals for Context {
         Self {
             #[cfg(feature = "database")]
             transaction: self.transaction.clone(),
-            ..Self::from_state(Arc::new(State {
-                app: Arc::clone(&self.state.app),
-                cold: OnceLock::new(),
-                request: None,
-                parent: Some(Arc::clone(&self.state)),
-                finish: Finish::open(),
-            }))
+            ..Self::from_parts(
+                Arc::clone(&self.state.app),
+                None,
+                Some(Arc::clone(&self.state)),
+                Finish::open(),
+            )
         }
     }
 

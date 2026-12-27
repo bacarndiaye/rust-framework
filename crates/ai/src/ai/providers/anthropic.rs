@@ -1,19 +1,22 @@
 //! Anthropic Messages API text provider (`/v1/messages`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 use futures_util::StreamExt;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::{TimeLimit, map_http_error, map_laravel_cloud_http_error, redact_api_key};
 use crate::ai::config::Anthropic;
 use crate::ai::error::{InsufficientCredits, Overloaded, ProviderError, RateLimited};
 use crate::ai::message::{
-    AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role, Usage,
+    Attachment, AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role,
+    Usage,
 };
 use crate::ai::provider::TextProvider;
 use crate::ai::step::{ResponseFormat, StepEvent, StepRequest, StepResponse, StepStream};
-use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition};
+use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition, ToolOutput};
 use crate::http::client;
 use crate::{Error, Result};
 
@@ -77,9 +80,7 @@ impl AnthropicProvider {
         body.insert("max_tokens".into(), json!(request.max_tokens.unwrap_or(4096)));
         body.insert("stream".into(), json!(stream));
 
-        if let Some(instructions) = &request.instructions
-            && !instructions.is_empty()
-        {
+        if let Some(instructions) = super::system_instructions(request) {
             if request.cache_instructions {
                 body.insert(
                     "system".into(),
@@ -99,11 +100,10 @@ impl AnthropicProvider {
             Value::Array(encode_messages(&self.name, &request.messages)),
         );
 
+        let version = claude_version(&request.model);
         let mut output_config = Map::new();
-        let mut thinking_enabled = false;
 
-        if let Some((thinking, effort)) = encode_reasoning(&request.model, request.reasoning) {
-            thinking_enabled = true;
+        if let Some((thinking, effort)) = encode_reasoning(version, request.reasoning) {
             if request.max_tokens.is_none()
                 && let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_u64)
             {
@@ -119,7 +119,12 @@ impl AnthropicProvider {
             }
         }
 
-        if supports_sampling_params(&request.model, thinking_enabled) {
+        if version < (4, 7)
+            && matches!(
+                request.reasoning,
+                ReasoningEffort::ProviderDefault | ReasoningEffort::None
+            )
+        {
             if let Some(temp) = request.temperature {
                 body.insert("temperature".into(), json!(temp));
             }
@@ -226,7 +231,7 @@ impl TextProvider for AnthropicProvider {
                         let next = pending_events.remove(0);
                         return Some((next, (sse, state, pending_events, done)));
                     }
-                    if done {
+                    if done || state.finished {
                         return None;
                     }
                     match sse.next().await {
@@ -258,16 +263,7 @@ impl TextProvider for AnthropicProvider {
                         Some(Err(error)) => {
                             return Some((Err(error.into()), (sse, state, pending_events, true)));
                         }
-                        None => {
-                            if !state.finished {
-                                state.emit_finish(&mut pending_events);
-                                if !pending_events.is_empty() {
-                                    let next = pending_events.remove(0);
-                                    return Some((next, (sse, state, pending_events, true)));
-                                }
-                            }
-                            return None;
-                        }
+                        None => return None,
                     }
                 }
             },
@@ -516,9 +512,6 @@ impl AnthropicStreamState {
     }
 
     fn emit_finish(&mut self, out: &mut Vec<Result<StepEvent>>) {
-        if self.finished {
-            return;
-        }
         self.finished = true;
         // A later `fallback` block discards the calls before it, so they aren't final until now...
         out.extend(
@@ -751,24 +744,7 @@ fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
                             blocks.push(json!({ "type": "text", "text": text }));
                         }
                         ContentPart::Attachment(attachment) => {
-                            let block_type = if attachment.is_image() { "image" } else { "document" };
-                            let source = match &attachment.source {
-                                AttachmentSource::Base64 { data } => json!({
-                                    "type": "base64",
-                                    "media_type": attachment.media_type,
-                                    "data": data,
-                                }),
-                                AttachmentSource::Url { url } => json!({
-                                    "type": "url",
-                                    "url": url,
-                                }),
-                                AttachmentSource::Path { .. }
-                                | AttachmentSource::Storage { .. }
-                                | AttachmentSource::Upload { .. } => {
-                                    unreachable!("attachments are resolved before provider dispatch")
-                                }
-                            };
-                            blocks.push(json!({ "type": block_type, "source": source }));
+                            blocks.push(encode_attachment_block(attachment));
                         }
                         _ => {}
                     }
@@ -794,7 +770,7 @@ fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
                         let mut block = Map::new();
                         block.insert("type".into(), json!("tool_result"));
                         block.insert("tool_use_id".into(), json!(result.id));
-                        block.insert("content".into(), json!(result.output.as_text()));
+                        block.insert("content".into(), encode_tool_output(&result.output));
                         if result.failed || result.denied {
                             block.insert("is_error".into(), json!(true));
                         }
@@ -808,6 +784,47 @@ fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
         }
     }
     encoded
+}
+
+fn encode_attachment_block(attachment: &Attachment) -> Value {
+    let block_type = if attachment.is_image() { "image" } else { "document" };
+    let source = match &attachment.source {
+        AttachmentSource::Base64 { data } => json!({
+            "type": "base64",
+            "media_type": attachment.media_type,
+            "data": data,
+        }),
+        AttachmentSource::Url { url } => json!({
+            "type": "url",
+            "url": url,
+        }),
+        AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } | AttachmentSource::Upload { .. } => {
+            unreachable!("attachments are resolved before provider dispatch")
+        }
+    };
+    json!({ "type": block_type, "source": source })
+}
+
+fn encode_tool_output(output: &ToolOutput) -> Value {
+    if !output.has_attachments() {
+        return json!(output.as_text());
+    }
+    let ToolOutput::Content(parts) = output else {
+        unreachable!("only ToolOutput::Content has attachments");
+    };
+    let mut blocks = Vec::new();
+    for part in parts {
+        match part {
+            ContentPart::Text { text } if !text.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            ContentPart::Attachment(attachment) => {
+                blocks.push(encode_attachment_block(attachment));
+            }
+            _ => {}
+        }
+    }
+    Value::Array(blocks)
 }
 
 fn encode_tools(tools: &[ToolDefinition]) -> Vec<Value> {
@@ -876,20 +893,6 @@ fn encode_tool_choice(choice: &ToolChoice) -> Value {
         ToolChoice::Required => json!({ "type": "any" }),
         ToolChoice::Tool(name) => json!({ "type": "tool", "name": name }),
     }
-}
-
-fn supports_sampling_params(model: &str, thinking_enabled: bool) -> bool {
-    if thinking_enabled {
-        return false;
-    }
-    let lower = model.trim().to_ascii_lowercase();
-    let lower = lower.strip_prefix("anthropic/").unwrap_or(&lower);
-    !(lower.starts_with("claude-5")
-        || lower.starts_with("claude-opus-5")
-        || lower.starts_with("claude-sonnet-5")
-        || lower.starts_with("claude-haiku-5")
-        || lower.starts_with("claude-fable-5")
-        || lower.starts_with("claude-mythos-5"))
 }
 
 fn history_has_tool_blocks(messages: &[Message]) -> bool {
@@ -974,18 +977,24 @@ fn normalize_anthropic_schema(schema: &Value) -> Value {
     Value::Object(out)
 }
 
-fn uses_adaptive_thinking(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    // Claude 3.x and 4.0–4.5 use explicit `budget_tokens`; Claude 4.6+ and 5.x use adaptive thinking.
-    !(lower.contains("-3-")
-        || lower.contains("-3.")
-        || lower.contains("-4-0")
-        || lower.contains("-4-1")
-        || lower.contains("-4-5")
-        || lower.ends_with("-4"))
+fn claude_version(model: &str) -> (u8, u8) {
+    // Limit each part to two digits so a release date can't become the minor version...
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u)\bclaude-(?:[a-z]+-)?(\d{1,2})(?:[-.](\d{1,2}))?\b").expect("valid Claude version pattern")
+    });
+
+    let Some(parts) = VERSION.captures(model) else {
+        return (u8::MAX, 0);
+    };
+
+    let major = parts[1].parse().expect("one or two digits");
+    let minor = parts
+        .get(2)
+        .map_or(0, |part| part.as_str().parse().expect("one or two digits"));
+    (major, minor)
 }
 
-fn encode_reasoning(model: &str, effort: ReasoningEffort) -> Option<(Value, Option<&'static str>)> {
+fn encode_reasoning(version: (u8, u8), effort: ReasoningEffort) -> Option<(Value, Option<&'static str>)> {
     if matches!(effort, ReasoningEffort::ProviderDefault) {
         return None;
     }
@@ -993,7 +1002,7 @@ fn encode_reasoning(model: &str, effort: ReasoningEffort) -> Option<(Value, Opti
         return Some((json!({ "type": "disabled" }), None));
     }
 
-    if uses_adaptive_thinking(model) {
+    if version >= (4, 6) {
         let level = match effort {
             ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
