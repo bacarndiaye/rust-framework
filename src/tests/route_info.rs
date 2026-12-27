@@ -171,7 +171,7 @@ async fn authentication_follows_middleware_order_exclusions_and_alternatives() {
     assert_eq!(routes.next().unwrap().security(), std::slice::from_ref(&global));
     assert_eq!(
         routes.next().unwrap().security(),
-        [global.clone(), required(vec![SecurityScheme::Session])]
+        [global.clone(), required(vec![SecurityScheme::Default])]
     );
     assert_eq!(
         routes.next().unwrap().security(),
