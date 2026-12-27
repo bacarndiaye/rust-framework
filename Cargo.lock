@@ -1606,6 +1606,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
+name = "fixed_decimal"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2214fb00f669ee96bee5bb29dfb1ddabe058b2bc426817efc79afa03c9bc55ae"
+dependencies = [
+ "displaydoc",
+ "smallvec",
+ "writeable",
+]
+
+[[package]]
 name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2059,6 +2070,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
 
 [[package]]
+name = "icu_plurals"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ef046647b445acf95ce0f8083fa292467d3df649959fa9a20f3f8abfd957c5d"
+dependencies = [
+ "fixed_decimal",
+ "icu_locale_fallback",
+ "icu_plurals_data",
+ "icu_provider",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_plurals_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43ff7df2c1a1d41588a6ddcba354d513d4a3e10eec22c06fe56d13c12a848ea"
+
+[[package]]
 name = "icu_properties"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2433,7 +2463,7 @@ checksum = "d4345964bb142484797b161f473a503a434de77149dd8c7427788c6e13379388"
 
 [[package]]
 name = "laravel-rust"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2462,6 +2492,7 @@ dependencies = [
  "inertia-laravel-rust",
  "inventory",
  "jiff",
+ "laravel-rust-ai",
  "laravel-rust-cache",
  "laravel-rust-client",
  "laravel-rust-console",
@@ -2509,6 +2540,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "tracing-appender",
@@ -2521,8 +2553,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-ai"
+version = "0.7.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "hex",
+ "http",
+ "jiff",
+ "laravel-rust",
+ "laravel-rust-ai-macros",
+ "laravel-rust-cache",
+ "laravel-rust-client",
+ "laravel-rust-core",
+ "laravel-rust-database",
+ "laravel-rust-events",
+ "laravel-rust-http",
+ "mime_guess",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ulid",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "laravel-rust-ai-macros"
+version = "0.7.0"
+dependencies = [
+ "laravel-rust-macro-support",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "laravel-rust-cache"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2550,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-client"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2583,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-console"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2605,6 +2677,7 @@ dependencies = [
  "rstest",
  "serde_urlencoded",
  "sha2 0.11.3",
+ "shlex",
  "signal-hook",
  "tempfile",
  "thiserror",
@@ -2615,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-core"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2633,29 +2706,35 @@ dependencies = [
  "cookie",
  "deunicode",
  "dotenvy",
+ "fixed_decimal",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
  "hmac",
  "http",
  "http-body",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_plurals",
  "idna",
  "indexmap",
  "inventory",
  "jiff",
  "laravel-rust",
+ "laravel-rust-inflector",
  "laravel-rust-macros",
  "log",
  "opentelemetry",
  "opentelemetry_sdk",
- "pluralizer",
  "regex",
  "rstest",
  "rustls",
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sha1 0.11.0",
  "sha2 0.11.3",
+ "subtle",
  "thiserror",
  "tokio",
  "tracing",
@@ -2669,7 +2748,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2716,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database-macros"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2726,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-events"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2756,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-feature"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2784,7 +2863,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2797,6 +2876,7 @@ dependencies = [
  "bytes",
  "cap-std",
  "cookie",
+ "crc32fast",
  "deunicode",
  "email_address",
  "futures-util",
@@ -2822,11 +2902,13 @@ dependencies = [
  "laravel-rust-redis",
  "laravel-vite-rust",
  "matchit",
+ "md-5",
  "mime_guess",
  "minijinja",
  "multer 4.0.0-rc.1",
  "num-bigint 0.5.1",
  "percent-encoding",
+ "qrcode",
  "redis",
  "regex",
  "reqwest",
@@ -2851,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http-macros"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2860,8 +2942,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-inflector"
+version = "0.7.0"
+dependencies = [
+ "regex",
+ "rstest",
+]
+
+[[package]]
 name = "laravel-rust-macro-support"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2871,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macros"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2881,10 +2971,10 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-model-macros"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
+ "laravel-rust-inflector",
  "laravel-rust-macro-support",
- "pluralizer",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2892,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-notifications"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2928,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2967,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue-macros"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2977,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-redis"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "inventory",
@@ -2992,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-reverb"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -3016,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-schedule"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3051,7 +3141,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-search"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -3074,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-validation-macros"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "jiff",
  "laravel-rust-macro-support",
@@ -3086,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-workflow"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3120,9 +3210,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-vite-rust"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45ab6914d5afe7eb6d2e656ea90f3ff4156bbfba9fc891f3e5009f2fa98540dc"
+checksum = "959303953e9a4e13d5ef9b5db57c74a72c109f9c6926be4e8288a310867bb614"
 dependencies = [
  "serde",
  "serde_json",
@@ -3695,16 +3785,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "pluralizer"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04ce2d0ba56221e6c35e611c313f5cdff3686691d59ff212a042256cc0b93c37"
-dependencies = [
- "once_cell",
- "regex",
-]
-
-[[package]]
 name = "polyval"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3843,6 +3923,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quote"
@@ -4005,6 +4091,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

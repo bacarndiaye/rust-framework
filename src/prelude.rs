@@ -29,9 +29,11 @@
 //! Tests import [`laravel::testing::prelude`](crate::testing::prelude) instead, which
 //! adds the test clients' traits.
 
+#[cfg(feature = "ai")]
+pub use crate::ai::{AiEmbeddings as _, AiMedia as _, AiSlice as _, AiText as _, Choice as _, Classify as _};
 #[cfg(feature = "database")]
 pub use crate::api::{ApiIncludes, ApiQuery, ApplyQuery as _};
-pub use crate::auth::{Authenticated, Authorizable};
+pub use crate::auth::{Authenticated, Authorizable, TwoFactorAuthenticatable as _};
 pub use crate::container::Inject;
 pub use crate::feature::{HasFeatures, OptionalFeatures as _};
 pub use crate::foundation::Application;

@@ -383,7 +383,7 @@ async fn a_chain_can_start_with_a_batch_and_waits_for_it_to_finish() {
         })
         .await
         .unwrap();
-    let queue::ChainDispatched::Batch(id) = start else {
+    let Some(queue::ChainDispatched::Batch(id)) = start else {
         panic!("the chain should return its first batch's ID");
     };
 
@@ -810,7 +810,7 @@ async fn a_leading_batch_and_its_continuation_wait_for_commit_and_are_discarded_
                 let start = queue::chain(queue::batch([item("faked")]))
                     .then(item("not run"))
                     .await?;
-                assert!(matches!(start, queue::ChainDispatched::Batch(_)));
+                assert!(matches!(start, Some(queue::ChainDispatched::Batch(_))));
                 fake.assert_nothing_batched();
                 Ok(())
             })
@@ -1324,6 +1324,42 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
         .await
         .unwrap();
     assert_eq!(failed, Some(1), "the cancelled batch's failed job is kept");
+}
+
+#[tokio::test]
+async fn application_code_retries_a_batchs_failed_job_unless_the_batch_was_cancelled() {
+    let directory = crate::support::TempDir::new("queue-batches-retry-function");
+    let app = sqlite(&directory, "database").await;
+    let failed_ids = async || {
+        app.scope(async || db::table("failed_jobs").order_by("id").pluck::<String>("job_id").await)
+            .await
+            .unwrap()
+    };
+
+    dispatch(&app, queue::batch([item_then("a", "fail")])).await;
+    work(&app, "").await.assert_successful();
+    let cancelled = failed_ids().await;
+    let error = app
+        .scope(async || queue::retry(cancelled[0].parse()?).await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("was cancelled"), "{error}");
+    assert_eq!(failed_ids().await, cancelled, "the failed job is kept");
+
+    let id = dispatch(&app, queue::batch([item_then("b", "fail")]).allow_failures()).await;
+    work(&app, "").await.assert_successful();
+    clear(&app).await;
+    app.resolve::<Repaired>().await.0.store(true, Ordering::SeqCst);
+    let failed = failed_ids().await;
+    assert!(
+        app.scope(async || queue::retry(failed[1].parse()?).await)
+            .await
+            .unwrap()
+    );
+    work(&app, "").await.assert_successful();
+    assert_eq!(records(&app).await, ["b"]);
+    assert_eq!(counts(&app, id).await, (1, 0, 0));
+    assert_eq!(failed_ids().await, cancelled);
 }
 
 #[tokio::test]

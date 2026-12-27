@@ -367,14 +367,9 @@ impl QueueFake {
         let jobs: Vec<EncodedJob> = self
             .recording
             .state()
-            .batches
-            .iter()
-            .flat_map(|batch| batch.spec.jobs.iter())
-            .flat_map(|chain| chain.jobs.iter())
-            .filter_map(|link| match link {
-                Link::Job(job) if job.job == J::NAME => Some(job.clone()),
-                _ => None,
-            })
+            .batched_jobs()
+            .filter(|job| job.job == J::NAME)
+            .cloned()
             .collect();
 
         // Decode outside the lock, since deserialization may reenter the application...
@@ -476,25 +471,16 @@ impl QueueFake {
     fn batched_job_count<J: Job>(&self) -> usize {
         self.recording
             .state()
-            .batches
-            .iter()
-            .flat_map(|batch| batch.spec.jobs.iter())
-            .flat_map(|chain| chain.jobs.iter())
-            .filter(|link| matches!(link, Link::Job(job) if job.job == J::NAME))
+            .batched_jobs()
+            .filter(|job| job.job == J::NAME)
             .count()
     }
 
     fn recorded_batched_names(&self) -> Vec<String> {
         self.recording
             .state()
-            .batches
-            .iter()
-            .flat_map(|batch| batch.spec.jobs.iter())
-            .flat_map(|chain| chain.jobs.iter())
-            .filter_map(|link| match link {
-                Link::Job(job) => Some(job.job.clone()),
-                Link::Batch { .. } => None,
-            })
+            .batched_jobs()
+            .map(|job| job.job.clone())
             .collect()
     }
 }
@@ -893,21 +879,34 @@ impl Deref for Fakes {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordOutcome {
+    NotFaked,
+    Recorded,
+    Suppressed,
+}
+
+impl RecordOutcome {
+    pub(super) fn is_faked(self) -> bool {
+        self != Self::NotFaked
+    }
+}
+
 impl Fakes {
-    pub(super) fn record(&self, payload: &Payload, connection: &str, queue: &str, delay: Duration) -> bool {
+    pub(super) fn record(&self, payload: &Payload, connection: &str, queue: &str, delay: Duration) -> RecordOutcome {
         let Some(recording) = self.active() else {
-            return false;
+            return RecordOutcome::NotFaked;
         };
         let now = crate::clock::system_timestamp();
         let mut state = recording.state();
         if !state.selects(&payload.job) {
-            return false;
+            return RecordOutcome::NotFaked;
         }
 
         if let Some(unique) = &payload.unique {
             let key = unique.key(&payload.job);
             if state.unique.get(&key).is_some_and(|until| now < *until) {
-                return true;
+                return RecordOutcome::Suppressed;
             }
             state
                 .unique
@@ -920,7 +919,7 @@ impl Fakes {
             queue: queue.to_owned(),
             delay,
         });
-        true
+        RecordOutcome::Recorded
     }
 
     pub(super) fn record_batch(&self, batch: &BatchSpec) -> bool {
@@ -981,6 +980,17 @@ struct RecordedBatch {
 impl State {
     fn selects(&self, job: &str) -> bool {
         !self.except.contains(job) && (self.only.is_empty() || self.only.contains(job))
+    }
+
+    fn batched_jobs(&self) -> impl Iterator<Item = &EncodedJob> {
+        self.batches
+            .iter()
+            .flat_map(|batch| &batch.spec.jobs)
+            .flat_map(|chain| &chain.jobs)
+            .filter_map(|link| match link {
+                Link::Job(job) => Some(job),
+                Link::Batch { .. } => None,
+            })
     }
 }
 

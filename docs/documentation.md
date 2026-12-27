@@ -39,6 +39,7 @@
     - [Feature Flags](feature-flags.md)
     - [File Storage](filesystem.md)
     - [HTTP Client](http-client.md)
+    - [Localization](localization.md)
     - [Package Development](packages.md)
     - [Processes](processes.md)
     - [Queues](queues.md)
@@ -61,12 +62,16 @@
     - [Search](search.md)
 - ## Security
     - [Authentication](authentication.md)
+    - [Two-Factor Authentication](two-factor-authentication.md)
+    - [API Authentication](api-authentication.md)
     - [Authorization](authorization.md)
     - [Email Verification](verification.md)
     - [Encryption](encryption.md)
     - [Hashing](hashing.md)
     - [Resetting Passwords](passwords.md)
     - [Social Login](social-login.md)
+- ## AI
+    - [AI SDK](ai.md)
 - ## Communication
     - [Mail](mail.md)
     - [Notifications](notifications.md)

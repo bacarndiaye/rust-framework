@@ -8,12 +8,12 @@ mod values;
 
 use std::any::Any;
 use std::fmt;
+use std::net::IpAddr;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use futures_util::future::BoxFuture;
-use serde_json::{Map, Value};
 
 #[doc(hidden)]
 pub use self::body::{CutOff, InContext};
@@ -51,6 +51,8 @@ pub struct Context {
     state: Arc<State>,
     finish: Option<Arc<Finish>>,
     building: Option<BuildScope>,
+    /// The language of the email or notification being built, which wins over the shared values.
+    locale: Option<Arc<Mutex<String>>>,
     #[cfg(feature = "database")]
     transaction: Option<crate::db::callbacks::Scope>,
     #[cfg(feature = "database")]
@@ -201,14 +203,31 @@ impl From<String> for LazyOrigin {
     }
 }
 
+/// The matched route as logs and error reports describe it, built once per route when the
+/// application starts.
+#[derive(Debug)]
+pub struct RouteDetails {
+    /// The HTTP methods, as `route:list` shows them.
+    pub methods: Vec<String>,
+    /// The domain pattern, or `None` for a route on any host.
+    pub domain: Option<String>,
+    /// The URI pattern, such as `/users/{user}`.
+    pub uri: String,
+    /// The path of the route's handler, such as `app::http::handlers::users::show`, or a
+    /// description of a route without one, such as `view about`.
+    pub handler: String,
+    /// Where the route was registered.
+    pub location: &'static Location<'static>,
+}
+
 pub struct RequestState {
     id: Option<http::HeaderValue>,
+    client_ip: Option<IpAddr>,
     method: http::Method,
     origin: LazyOrigin,
     /// The request's URI, cloned cheaply via its reference-counted bytes.
     uri: http::Uri,
-    route: OnceLock<Arc<str>>,
-    route_location: OnceLock<&'static Location<'static>>,
+    route: OnceLock<Arc<RouteDetails>>,
     current_route: OnceLock<Arc<dyn Any + Send + Sync>>,
     boundary_snapshot: OnceLock<Arc<http::request::Parts>>,
     boundary_snapshot_clean: AtomicBool,
@@ -254,11 +273,11 @@ impl RequestState {
 
         Self {
             id: None,
+            client_ip: None,
             method: request.method().clone(),
             origin: origin.into(),
             uri: request.uri().clone(),
             route: OnceLock::new(),
-            route_location: OnceLock::new(),
             current_route: OnceLock::new(),
             boundary_snapshot: OnceLock::new(),
             boundary_snapshot_clean: AtomicBool::new(false),
@@ -286,6 +305,18 @@ impl RequestState {
     pub fn with_id(mut self, id: http::HeaderValue) -> Self {
         self.id = Some(id);
         self
+    }
+
+    /// Attach the client's address, as `Request::ip()` resolves it behind trusted proxies.
+    #[must_use]
+    pub fn with_client_ip(mut self, ip: IpAddr) -> Self {
+        self.client_ip = (!ip.is_unspecified()).then_some(ip);
+        self
+    }
+
+    /// The client's address, when the kernel knows it.
+    pub fn client_ip(&self) -> Option<IpAddr> {
+        self.client_ip
     }
 
     /// The request's ID, when the kernel generated or accepted one.
@@ -326,24 +357,21 @@ impl RequestState {
         self.uri.query().unwrap_or_default()
     }
 
-    /// The matched route pattern, such as `/users/{user}`, once routing matches a route.
-    pub fn route(&self) -> Option<&str> {
+    /// The request's URL with its query, such as `https://example.com/users?page=2`.
+    pub fn full_url(&self) -> String {
+        let path_and_query = self.uri.path_and_query().map_or("/", |path| path.as_str());
+
+        format!("{}{path_and_query}", self.origin())
+    }
+
+    /// The matched route, once routing matches one.
+    pub fn route(&self) -> Option<&RouteDetails> {
         self.route.get().map(Arc::as_ref)
     }
 
-    /// Record the matched route pattern for this request.
-    pub fn set_route(&self, route: Arc<str>) {
+    /// Record the matched route.
+    pub fn set_route(&self, route: Arc<RouteDetails>) {
         let _ = self.route.set(route);
-    }
-
-    /// Where the matched route was registered, once routing matches a route.
-    pub fn route_location(&self) -> Option<&'static Location<'static>> {
-        self.route_location.get().copied()
-    }
-
-    /// Record where the matched route was registered.
-    pub fn set_route_location(&self, location: &'static Location<'static>) {
-        let _ = self.route_location.set(location);
     }
 
     /// Record the matched route metadata (erased `CurrentRoute`) so routing doesn't need to
@@ -411,26 +439,23 @@ impl RequestState {
 
     /// The input the request's form was validated from, which a failed validation flashes.
     pub fn form_input(&self) -> Option<FormMap> {
-        let input = self
-            .cold
-            .get()?
-            .input
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let input = self.form_providers()?;
         Some((input.make)())
     }
 
     /// The request's submitted `_form` field, read without converting the whole body to JSON.
     pub fn submitted_form(&self) -> Option<String> {
-        let input = self
-            .cold
+        let input = self.form_providers()?;
+        (input.submitted_form)()
+    }
+
+    fn form_providers(&self) -> Option<Arc<FormInput>> {
+        self.cold
             .get()?
             .input
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        (input.submitted_form)()
+            .clone()
     }
 
     /// Register lazy providers for the request's submitted `_form` name and flashable form input.
@@ -461,6 +486,24 @@ impl RequestState {
 }
 
 impl Context {
+    fn from_parts(app: Arc<App>, request: Option<RequestState>, finish: Finish) -> Self {
+        Self {
+            state: Arc::new(State {
+                app,
+                cold: OnceLock::new(),
+                request,
+                finish,
+            }),
+            finish: None,
+            building: None,
+            locale: None,
+            #[cfg(feature = "database")]
+            transaction: None,
+            #[cfg(feature = "database")]
+            database_defaults: crate::db::defaults::Defaults::default(),
+        }
+    }
+
     /// The context a factory runs in. A transient belongs to the one resolution that builds it, so
     /// it runs in the resolving context, such as a request. A singleton outlives that context, so
     /// it runs in one of its own.
@@ -474,6 +517,14 @@ impl Context {
         Self {
             building: Some(scope),
             ..resolving.unwrap_or_else(|| Self::unowned(app))
+        }
+    }
+
+    /// The values that every clone of this context shares.
+    fn shared_values(&self) -> Arc<Values> {
+        match self.state.cold.get() {
+            Some(cold) => Arc::clone(&cold.values.lock().unwrap_or_else(PoisonError::into_inner)),
+            None => Arc::clone(&EMPTY_VALUES),
         }
     }
 
@@ -543,6 +594,7 @@ impl Context {
     /// # }
     /// ```
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        let future = Box::pin(future);
         #[cfg(feature = "database")]
         return crate::db::defaults::scope(
             self.database_defaults.clone(),
@@ -604,6 +656,19 @@ pub trait Internals: Sized {
 
     /// Closes the finish queue and drops any unrun callbacks, such as on shutdown cut-off.
     fn close_finish(&self);
+
+    /// This context in the language `locale`, for work such as building one user's email. It shares
+    /// everything else with the original, whose language doesn't change. Without a `locale`, it
+    /// keeps this context's language.
+    #[must_use]
+    fn with_locale(self, locale: Option<String>) -> Self;
+
+    /// The language chosen with [`with_locale`](Self::with_locale) or `lang::set_locale`, if any.
+    fn locale(&self) -> Option<String>;
+
+    /// Changes the language, but only for the work that [`with_locale`](Self::with_locale) covers
+    /// when it's called inside some.
+    fn set_locale(&self, locale: String);
 
     /// A new context for the same application, in this context's database transaction, so a job
     /// run now with `dispatch_sync` sees its caller's rows.
@@ -669,6 +734,9 @@ pub trait Internals: Sized {
     /// Panics when the application wasn't built with a `T`, which is a bug in the framework.
     fn part<T: Send + Sync + 'static>(&self) -> &T;
 
+    /// Look up an optional framework part `T` (such as one registered by an optional Cargo feature).
+    fn try_part<T: Send + Sync + 'static>(&self) -> Option<&T>;
+
     /// Reports `error` to the application's reporter, and records it for the request's test response.
     fn report(&self, error: crate::Error);
 
@@ -706,11 +774,12 @@ pub trait Internals: Sized {
     /// values here, for example.
     fn local<T: Default + Send + Sync + 'static>(&self) -> Arc<T>;
 
-    /// The values the context carries, which `laravel::context::add` and its siblings change.
+    /// The values the context carries, which `laravel::context::add` and its siblings change, and
+    /// the language that [`locale`](Self::locale) returns.
     fn values(&self) -> Arc<Values>;
 
     /// Replaces the values the context carries, as a queued job does with the values of its dispatcher.
-    fn restore_values(&self, logged: Map<String, Value>, hidden: Map<String, Value>);
+    fn restore_values(&self, values: Arc<Values>);
 
     /// The context's read and write routing for the database connection `id`.
     #[cfg(feature = "database")]
@@ -719,37 +788,11 @@ pub trait Internals: Sized {
 
 impl Internals for Context {
     fn new(app: Arc<App>, request: Option<RequestState>) -> Self {
-        Self {
-            state: Arc::new(State {
-                app,
-                cold: OnceLock::new(),
-                request,
-                finish: Finish::open(),
-            }),
-            finish: None,
-            building: None,
-            #[cfg(feature = "database")]
-            transaction: None,
-            #[cfg(feature = "database")]
-            database_defaults: crate::db::defaults::Defaults::default(),
-        }
+        Self::from_parts(app, request, Finish::open())
     }
 
     fn unowned(app: Arc<App>) -> Self {
-        Self {
-            state: Arc::new(State {
-                app,
-                cold: OnceLock::new(),
-                request: None,
-                finish: Finish::unowned(),
-            }),
-            finish: None,
-            building: None,
-            #[cfg(feature = "database")]
-            transaction: None,
-            #[cfg(feature = "database")]
-            database_defaults: crate::db::defaults::Defaults::default(),
-        }
+        Self::from_parts(app, None, Finish::unowned())
     }
 
     fn with_own_finish(mut self) -> Self {
@@ -774,6 +817,27 @@ impl Internals for Context {
 
     fn close_finish(&self) {
         self.finish_slot().close();
+    }
+
+    fn with_locale(mut self, locale: Option<String>) -> Self {
+        if let Some(locale) = locale {
+            self.locale = Some(Arc::new(Mutex::new(locale)));
+        }
+        self
+    }
+
+    fn locale(&self) -> Option<String> {
+        match &self.locale {
+            Some(locale) => Some(locale.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+            None => self.shared_values().locale.clone(),
+        }
+    }
+
+    fn set_locale(&self, locale: String) {
+        match &self.locale {
+            Some(scoped) => *scoped.lock().unwrap_or_else(PoisonError::into_inner) = locale,
+            None => self.change_values(|values| values.locale = Some(locale)),
+        }
     }
 
     fn fresh(&self) -> Self {
@@ -841,6 +905,10 @@ impl Internals for Context {
         self.state.app.part()
     }
 
+    fn try_part<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.state.app.try_part()
+    }
+
     fn report(&self, error: crate::Error) {
         let reported = self.state.app.reporter.report(&error);
 
@@ -899,14 +967,16 @@ impl Internals for Context {
     }
 
     fn values(&self) -> Arc<Values> {
-        match self.state.cold.get() {
-            Some(cold) => Arc::clone(&cold.values.lock().unwrap_or_else(PoisonError::into_inner)),
-            None => Arc::clone(&EMPTY_VALUES),
+        let mut values = self.shared_values();
+        if self.locale.is_some() {
+            Arc::make_mut(&mut values).locale = self.locale();
         }
+
+        values
     }
 
-    fn restore_values(&self, logged: Map<String, Value>, hidden: Map<String, Value>) {
-        self.change_values(|values| *values = Values { logged, hidden });
+    fn restore_values(&self, values: Arc<Values>) {
+        *self.state.cold().values.lock().unwrap_or_else(PoisonError::into_inner) = values;
     }
 
     #[cfg(feature = "database")]
@@ -918,6 +988,10 @@ impl Internals for Context {
 impl App {
     pub fn part<T: Send + Sync + 'static>(&self) -> &T {
         self.parts.get().unwrap_or_else(|| Self::missing::<T>())
+    }
+
+    pub fn try_part<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.parts.get()
     }
 
     #[cold]

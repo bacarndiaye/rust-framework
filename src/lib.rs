@@ -72,16 +72,8 @@
 
 extern crate self as laravel;
 
-#[cfg(all(
-    feature = "database",
-    not(any(
-        feature = "database-sqlite",
-        feature = "database-postgres",
-        feature = "database-mysql"
-    ))
-))]
-compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
-
+#[cfg(feature = "ai")]
+pub mod ai;
 pub mod api;
 pub mod auth;
 pub mod broadcast;
@@ -104,6 +96,7 @@ pub mod head;
 pub mod http;
 #[cfg(feature = "inertia")]
 pub mod inertia;
+pub mod lang;
 pub mod lottery;
 pub mod mail;
 #[cfg(feature = "database")]

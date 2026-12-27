@@ -72,9 +72,9 @@ route.get("/status", status::show).without_middleware::<Throttle>();
 <a name="how-requests-are-counted"></a>
 ### How requests are counted
 
-Throttles track a separate counter for each client. For authenticated users, Laravel keys the counter by user ID so all of their requests share one limit across devices and IP addresses. For guests, Laravel keys the counter by IP address as resolved by your [trusted proxies](middleware.md#trusting-proxies).
+For authenticated users, Laravel counts requests by user ID across devices and IP addresses. For guests, Laravel uses the client address reported by your [trusted proxies](middleware.md#trusting-proxies). Each IPv4 address gets its own limit. IPv6 addresses on the same `/64` network share a limit, so changing addresses within that network doesn't reset the count.
 
-Laravel resolves the authenticated user from the session or from a [request guard](authentication.md#request-guards) like `ApiTokens`. Because request guards authenticate inside `Authenticate::via`, attach `Throttle` after it so the throttle can identify the user rather than falling back to their IP address:
+Laravel resolves the authenticated user from the session or from a [request guard](authentication.md#request-guards) like `ApiTokens`. Because request guards authenticate inside `Authenticate::via`, attach `Throttle` after it so the throttle can identify the user rather than counting them as a guest:
 
 ```rust
 use laravel::auth::Authenticate;
@@ -118,7 +118,7 @@ route
 
 When the appropriate limit depends on the caller (for example, offering higher API quotas on paid plans), write a [`#[middleware]` function](middleware.md#defining-middleware) that constructs a `Throttle` dynamically and delegates to its `handle` method.
 
-For example, suppose each `User` is a member of a `Team` whose plan sets `api_requests_per_minute`. This middleware calls `by` to share a per-team limit across all members of a signed-in user's team, and falls back to a lower per-IP limit for guests:
+For example, suppose each `User` is a member of a `Team` whose plan sets `api_requests_per_minute`. This middleware calls `by` to share a limit across all members of a signed-in user's team and sets a lower limit for guests:
 
 ```rust
 use laravel::auth::Auth;
@@ -152,7 +152,7 @@ pub async fn throttle_api(
 }
 ```
 
-Whereas `bucket` names the feature or group of routes being counted, `by` chooses who the counter tracks in place of the authenticated user or IP address, and `global` shares one counter across all clients. You may combine `bucket` and `by` to keep separate counters per feature for the same key, or to carry over a team's usage when their plan limit changes.
+Whereas `bucket` names the feature or group of routes being counted, `by` chooses who the counter tracks in place of the authenticated user or client network, and `global` shares one counter across all clients. You may combine `bucket` and `by` to keep separate counters per feature for the same key, or to carry over a team's usage when their plan limit changes.
 
 Then attach `throttle_api` to your routes or route groups:
 
@@ -228,42 +228,13 @@ pub async fn store(user: Authenticated<User>) -> laravel::Result<Redirect> {
 <a name="clearing-attempts"></a>
 ### Clearing attempts
 
-Sometimes a successful action should reset a client's rate limit. On a login form, for example, [calling `throttle` on the login attempt](authentication.md#throttling-login-attempts) clears the count when the user signs in and reports any wait as a validation error.
-
-If you'd rather return a `429` response, you may manage the count yourself. Call `rate_limit::attempt` before checking the password so concurrent requests can't slip past the limit, then call `rate_limit::clear` after login succeeds:
+Sometimes a successful action should reset a client's rate limit. For instance, Laravel [limits login attempts](authentication.md#throttling-login-attempts) and clears the count when the password matches. To reset a limit of your own, pass the same key to `rate_limit::clear` after the action succeeds:
 
 ```rust
-use laravel::auth::Auth;
-use laravel::hash::Password;
-use laravel::prelude::*;
-use laravel::rate_limit::{self, Limit};
-use laravel::validation::ValidRequest;
+use laravel::rate_limit;
 
-#[laravel::input]
-#[validate(anyone)]
-pub struct Login {
-    #[validate(required, email)]
-    email: String,
-    #[validate(required)]
-    password: Password,
-}
-
-pub async fn login(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Result<Redirect> {
-    let limit = Limit::per_minute(5);
-
-    let key = format!("login:{}|{}", login.email.ascii().to_lowercase(), login.request().ip());
-
-    rate_limit::attempt(&key, limit).await??;
-
-    auth.attempt(&login.email, &login.password).await?;
-
-    rate_limit::clear(&key).await?;
-
-    Ok(Redirect::intended(dashboard::show, ()))
-}
+rate_limit::clear(&format!("invitations:{}", user.id)).await?;
 ```
-
-The handler extracts [`ValidRequest`](validation.md#reading-the-request-with-the-input) instead of `Valid` so it has access to both the validated `Login` fields and the client's IP address on the underlying request.
 
 <a name="counting-only-some-attempts"></a>
 ### Counting only some attempts

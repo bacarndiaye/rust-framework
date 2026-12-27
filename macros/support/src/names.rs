@@ -81,6 +81,13 @@ fn parse(attrs: &[Attribute], direction: &str, skip: &str, conversions: &[&str])
     Ok(names)
 }
 
+pub fn input_name(name: &str, field: &Names, container: &Names) -> syn::Result<String> {
+    if let Some(rename) = &field.rename {
+        return Ok(rename.clone());
+    }
+    rename(name, container.rename_all.as_ref())
+}
+
 pub fn rename(name: &str, case: Option<&LitStr>) -> syn::Result<String> {
     let Some(case) = case else {
         return Ok(name.to_owned());

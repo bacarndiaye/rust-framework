@@ -965,10 +965,11 @@ impl ApplicationBuilder {
         self
     }
 
-    /// Build the application, then run the console command given on the command line.
+    /// Load `.env` into the process environment, build the application, then run the console
+    /// command given on the command line.
     ///
     /// With no command, the application serves requests, as [`Application::run`] does. Call this
-    /// from a binary's `main`:
+    /// from a synchronous `main` before starting any threads:
     ///
     /// ```no_run
     /// use std::process::ExitCode;
@@ -981,9 +982,14 @@ impl ApplicationBuilder {
     /// When the application can't be built, `run` prints the [`StartupError`], and the process
     /// exits with status `1`.
     #[must_use = "return the exit code from `main`, or the process exits with status 0 when startup fails"]
-    pub fn run(self) -> ExitCode {
+    pub fn run(mut self) -> ExitCode {
+        let env = self.env.get_or_insert_with(Env::from_process);
+        if let Err(code) = Application::export_dotenv(&env.take_dotenv()) {
+            return code;
+        }
+
         match self.try_create() {
-            Ok(application) => application.run(),
+            Ok(application) => application.run_command_line(),
             Err(error) => {
                 crate::console::Console::terminal().error(error.to_string());
                 ExitCode::FAILURE
@@ -1116,6 +1122,8 @@ fn register(
     let auth = Arc::new(auth);
     registrar.instance_as::<dyn crate::http::identity::Identify>(Arc::clone(&auth) as _);
     registrar.instance_as(auth);
+    #[cfg(feature = "database")]
+    registrar.instance_as::<dyn crate::auth::TokenStore>(Arc::new(crate::auth::tokens::DatabaseTokens));
 
     #[cfg(feature = "database")]
     crate::session::database::validate(&config.session).map_err(|error| StartupError::Session(error.to_string()))?;
@@ -1137,6 +1145,15 @@ fn register(
         let engines = laravel_search::search::engines(std::mem::take(&mut registrar.search), &settings)
             .map_err(|error| StartupError::Search(error.to_string()))?;
         registrar.part(engines);
+    }
+    #[cfg(feature = "ai")]
+    {
+        let settings = config.get::<crate::config::ai::Ai>().cloned().unwrap_or_default();
+        let registry = laravel_ai::ai::registry(std::mem::take(&mut registrar.ai), &settings)
+            .map_err(|error| StartupError::Ai(error.to_string()))?;
+        registrar.part(registry);
+        #[cfg(feature = "database")]
+        registrar.part(laravel_ai::ai::db_text_embedder());
     }
     let queue_drivers = std::mem::take(&mut registrar.queue)
         .register(&registrar.services)
@@ -1180,6 +1197,13 @@ fn register(
 /// the environment.
 #[cfg(feature = "database")]
 fn register_database(registrar: &mut Registrar, config: &Config) -> Result<(), StartupError> {
+    use crate::http::MiddlewareConfigInternals as _;
+    use crate::http::middleware::PreventStaleDatabaseReads;
+
+    registrar
+        .middleware
+        .share_with_stateful_api::<PreventStaleDatabaseReads>();
+
     let migrations = std::mem::take(&mut registrar.migrations);
     migrations.validate().map_err(StartupError::Migrations)?;
     registrar.instance(migrations);
@@ -1225,6 +1249,7 @@ fn assemble(
         middleware,
         mut routing,
         views,
+        translations,
         logging: log_layers,
         errors,
         head,
@@ -1235,6 +1260,9 @@ fn assemble(
         ..
     } = registrar;
     let views = views.build(&config);
+    let translations =
+        crate::lang::Translations::load(&config.app.base_path.join("lang"), &translations, config.app.debug)
+            .map_err(StartupError::Translations)?;
 
     let encrypter = Encrypter::from_config(&config.app);
     let handler = Arc::new(ErrorHandler::new(errors, &config));
@@ -1272,9 +1300,11 @@ fn assemble(
         parts.insert(table);
         parts.insert(Boot::new(Weak::clone(shared), providers, booted));
         parts.insert(views);
+        parts.insert(translations);
         parts.insert_shared(assets);
         parts.insert(head);
         parts.insert(crate::task::ticks::Ticking::default());
+        parts.insert(crate::task::SleepFakes::default());
         parts.insert(AuthProblems(auth_problems));
         #[cfg(feature = "reverb")]
         parts.insert(crate::reverb::front(reverb, Arc::clone(handler.reporter())));
@@ -1396,6 +1426,9 @@ pub enum StartupError {
     /// The configured search engine names a driver that isn't registered.
     #[error("the application's search engine is invalid: {0}")]
     Search(String),
+    /// The configured AI provider settings are invalid.
+    #[error("the application's AI configuration is invalid: {0}")]
+    Ai(String),
     /// The default queue connection isn't defined, a connection is invalid, or two jobs share a name.
     #[error("the application's queue is invalid: {0}")]
     Queue(String),
@@ -1429,6 +1462,9 @@ pub enum StartupError {
     /// Bcrypt's rounds are out of the range it accepts.
     #[error("the application's password hashing is invalid: {0}")]
     Hashing(String),
+    /// A translation file in `lang` can't be read or holds an invalid translation.
+    #[error("the application's translations are invalid: {0}")]
+    Translations(String),
     /// Environment variables are set to values that are invalid for their settings.
     #[error(transparent)]
     Env(#[from] InvalidEnv),

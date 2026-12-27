@@ -9,6 +9,7 @@ use bytes::Bytes;
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode, Uri, header};
 use http_body_util::LengthLimitError;
+use ipnet::Ipv6Net;
 use serde_json::{Map, Value};
 use sync_wrapper::SyncWrapper;
 
@@ -174,7 +175,7 @@ pub(crate) fn has_loaded_input(extensions: &http::Extensions) -> bool {
     extensions.get::<LoadedInput>().is_some()
 }
 
-pub(crate) fn client_ip(extensions: &http::Extensions) -> IpAddr {
+pub fn client_ip(extensions: &http::Extensions) -> IpAddr {
     extensions
         .get::<TrustedClient>()
         .map(|client| client.0)
@@ -184,6 +185,13 @@ pub(crate) fn client_ip(extensions: &http::Extensions) -> IpAddr {
                 .map(|info| info.0.ip().to_canonical())
         })
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+pub(crate) fn ip_network(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(address) => address.to_string(),
+        IpAddr::V6(address) => Ipv6Net::new_assert(address, 64).trunc().to_string(),
+    }
 }
 
 pub(crate) enum JsonBody<'a> {
@@ -432,20 +440,24 @@ impl Request {
             }
         })?;
 
-        let json_key_bytes = match kind {
+        let (has_input, json_key_bytes) = match kind {
             BodyKind::Json if !bytes.is_empty() => {
+                let raw = raw_json_body(&bytes)?;
                 let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
-                validate_json_body(&bytes, max_key_bytes)?
+                (
+                    raw.get().starts_with('{'),
+                    input::validate_raw_json(raw, max_key_bytes)?,
+                )
             }
             BodyKind::Form => {
                 let max_fields = config_of(&self.parts.extensions).server.max_input_vars;
                 input::check_form_fields(&bytes, max_fields)?;
-                0
+                (true, 0)
             }
-            _ => 0,
+            _ => (false, 0),
         };
 
-        if kind == BodyKind::Form || (kind == BodyKind::Json && bytes_starts_with_object(&bytes)) {
+        if has_input {
             self.input = Some(Arc::default());
         }
         self.loaded = Some(Loaded::Bytes {
@@ -631,10 +643,7 @@ impl Request {
     /// The token from an `Authorization: Bearer` header, with the scheme matched in any letter
     /// case. Returns `None` when there's no such header or the token is empty.
     pub fn bearer_token(&self) -> Option<&str> {
-        let (scheme, token) = self.header(header::AUTHORIZATION)?.split_once(' ')?;
-        let token = token.trim_start();
-
-        (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+        bearer_token(self.headers())
     }
 
     /// The client's IP address. Behind a [trusted proxy](crate::http::MiddlewareConfig::trust_proxies),
@@ -646,6 +655,19 @@ impl Request {
     /// built by hand, the address is `0.0.0.0`.
     pub fn ip(&self) -> IpAddr {
         client_ip(&self.parts.extensions)
+    }
+
+    /// The client's IPv4 address or IPv6 `/64` network for rate limiting.
+    /// Use [`ip`](Self::ip) for the exact address.
+    ///
+    /// ```
+    /// # use laravel::http::Request;
+    /// # fn example(request: &Request) {
+    /// let key = format!("uploads:{}", request.ip_network());
+    /// # }
+    /// ```
+    pub fn ip_network(&self) -> String {
+        ip_network(self.ip())
     }
 
     /// A cookie's value as the browser sent it. On routes in the `web` group, the value is already
@@ -697,27 +719,33 @@ impl Request {
     /// The content types that the `Accept` header lists, lowercased and sorted by quality value
     /// with the most preferred first. Types that the header rules out with `q=0` are left out.
     pub fn acceptable_types(&self) -> Vec<String> {
-        let mut types: Vec<(String, f32)> = self
+        self.weighted(&header::ACCEPT)
+    }
+
+    /// The values of a header like `Accept`, lowercased and sorted by quality value, without the
+    /// values that `q=0` rules out.
+    fn weighted(&self, name: &header::HeaderName) -> Vec<String> {
+        let mut values: Vec<(String, f32)> = self
             .parts
             .headers
-            .get_all(header::ACCEPT)
+            .get_all(name)
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(','))
             .filter_map(|item| {
                 let mut parts = item.split(';');
-                let kind = parts.next()?.trim().to_ascii_lowercase();
+                let value = parts.next()?.trim().to_ascii_lowercase();
                 let quality = parts
                     .filter_map(|parameter| parameter.trim().split_once('='))
                     .filter(|(name, _)| name.eq_ignore_ascii_case("q"))
                     .find_map(|(_, quality)| quality.trim().parse::<f32>().ok())
                     .unwrap_or(1.0);
-                (!kind.is_empty() && quality > 0.0).then_some((kind, quality))
+                (!value.is_empty() && quality > 0.0).then_some((value, quality))
             })
             .collect();
 
-        types.sort_by(|a, b| b.1.total_cmp(&a.1));
-        types.into_iter().map(|(kind, _)| kind).collect()
+        values.sort_by(|a, b| b.1.total_cmp(&a.1));
+        values.into_iter().map(|(value, _)| value).collect()
     }
 
     /// Whether the client accepts any of the given content types. Each type may be a full type,
@@ -765,6 +793,36 @@ impl Request {
                 })
                 .copied()
         })
+    }
+
+    /// The language that the `Accept-Language` header prefers among the application's languages:
+    /// `APP_LOCALE` and the languages with a translation file in `lang`. Pass it to
+    /// [`lang::set_locale`](crate::lang::set_locale) to answer each visitor in their language:
+    ///
+    /// ```no_run
+    /// use laravel::http::{Next, Request, Response, middleware};
+    /// use laravel::lang;
+    ///
+    /// #[middleware]
+    /// pub async fn localize(request: Request, next: Next) -> Response {
+    ///     lang::set_locale(request.preferred_locale());
+    ///
+    ///     next.run(request).await
+    /// }
+    /// ```
+    ///
+    /// A header language with a region, such as `es-MX`, matches the application's `es`, and
+    /// `pt` matches the application's `pt_BR`. Returns `APP_LOCALE` when the header prefers none
+    /// of the application's languages, or when the request has no `Accept-Language` header.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside the application.
+    #[must_use]
+    pub fn preferred_locale(&self) -> String {
+        let context = crate::context::Context::expect("Request::preferred_locale");
+
+        crate::lang::negotiate(&context, &self.weighted(&header::ACCEPT_LANGUAGE))
     }
 
     pub(crate) fn shared_config(&self) -> Arc<Config> {
@@ -848,7 +906,7 @@ impl Request {
         }
 
         let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
-        let (mut value, _) = parse_json_body(bytes, max_key_bytes)?;
+        let mut value = parse_json_body(bytes, max_key_bytes)?;
         if let Some(transforms) = transforms {
             transforms.apply_value(&mut value);
         }
@@ -930,16 +988,14 @@ fn form_input_from_object(object: &InputObject, passwords: &[Vec<String>]) -> Ma
     input
 }
 
-fn bytes_starts_with_object(bytes: &[u8]) -> bool {
-    bytes.iter().find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) == Some(&b'{')
+fn raw_json_body(bytes: &[u8]) -> Result<&serde_json::value::RawValue> {
+    let text = std::str::from_utf8(bytes).map_err(|error| input::invalid_json(&error))?;
+    serde_json::from_str(text).map_err(|error| input::invalid_json(&error))
 }
 
-/// Validates a JSON body's UTF-8, syntax, nesting depth, and cumulative key-byte budget without
-/// allocating an [`InputValue`] tree.
-fn validate_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<usize> {
-    let text = std::str::from_utf8(bytes).map_err(|error| input::invalid_json(&error))?;
-    let raw: &serde_json::value::RawValue = serde_json::from_str(text).map_err(|error| input::invalid_json(&error))?;
-    input::validate_raw_json(raw, max_key_bytes)
+fn parse_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<InputValue> {
+    let (value, _) = input::from_raw_json(raw_json_body(bytes)?, max_key_bytes)?;
+    Ok(value)
 }
 
 fn body_object<'a>(
@@ -964,10 +1020,7 @@ fn materialize_body(bytes: &[u8], kind: BodyKind, transforms: Option<&Transforms
     let mut object = if kind == BodyKind::Form {
         input::parse_form_body(bytes)
     } else {
-        let Ok((value, _)) = parse_json_body(bytes, None) else {
-            return InputObject::new();
-        };
-        let Some(object) = value.into_object() else {
+        let Some(object) = parse_json_body(bytes, None).ok().and_then(InputValue::into_object) else {
             return InputObject::new();
         };
         object
@@ -1004,32 +1057,27 @@ fn top_level_body_string(
     }
 }
 
-/// Parses a JSON body into an [`InputValue`], keeping exact raw number text via `serde_json::value::RawValue`.
-fn parse_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<(InputValue, usize)> {
-    let text = std::str::from_utf8(bytes).map_err(|error| input::invalid_json(&error))?;
-    let raw: &serde_json::value::RawValue = serde_json::from_str(text).map_err(|error| input::invalid_json(&error))?;
-    input::from_raw_json(raw, max_key_bytes)
-}
-
 async fn read_body(body: Body, limit: usize) -> std::result::Result<Bytes, axum::Error> {
     let mut body = http_body_util::Limited::new(body, limit);
     let mut first: Option<Bytes> = None;
     let mut combined: Option<bytes::BytesMut> = None;
     while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
-        if let Ok(data) = frame.map_err(axum::Error::new)?.into_data() {
-            if data.is_empty() {
-                continue;
-            }
-            if let Some(buf) = combined.as_mut() {
-                buf.extend_from_slice(&data);
-            } else if let Some(prev) = first.take() {
-                let mut buf = bytes::BytesMut::with_capacity(prev.len() + data.len());
-                buf.extend_from_slice(&prev);
-                buf.extend_from_slice(&data);
-                combined = Some(buf);
-            } else {
-                first = Some(data);
-            }
+        let Ok(data) = frame.map_err(axum::Error::new)?.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+
+        if let Some(buffer) = combined.as_mut() {
+            buffer.extend_from_slice(&data);
+        } else if let Some(previous) = first.take() {
+            let mut buffer = bytes::BytesMut::with_capacity(previous.len() + data.len());
+            buffer.extend_from_slice(&previous);
+            buffer.extend_from_slice(&data);
+            combined = Some(buffer);
+        } else {
+            first = Some(data);
         }
     }
 
@@ -1176,6 +1224,13 @@ fn is_valid_host(value: &str) -> bool {
         });
 
     host_is_valid && port_is_valid
+}
+
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    let token = token.trim_start();
+
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 #[cfg(test)]
