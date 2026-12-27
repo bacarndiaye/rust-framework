@@ -1004,7 +1004,7 @@ async fn update_preserves_concurrent_writes_and_skips_all_missing_sometimes_fiel
         recorded.updates.lock().unwrap().clear();
 
         // Another request updates votes concurrently in the database.
-        update!(User::query().filter(User::id.eq(taylor.id)) { votes: 42 }).await?;
+        update!(User::query().filter(User::id.eq(taylor.id)) { votes += 42 }).await?;
 
         // Updating name on the stale handle (with both hooks and Updated listeners active)
         // must write only name + updated_at and leave the concurrent votes = 42 intact.
