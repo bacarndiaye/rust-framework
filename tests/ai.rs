@@ -1267,6 +1267,10 @@ async fn streaming_events_sse_vercel_ag_ui_and_broadcast() {
             .unwrap();
         assert_eq!(resp.output, "Live broadcast");
         assert!(!broadcast_fake.broadcast_named("text_delta").is_empty());
+        assert_eq!(
+            broadcast_fake.broadcast_named("stream_end")[0].payload["type"],
+            "stream_end"
+        );
     })
     .await;
 
@@ -1282,6 +1286,17 @@ async fn streaming_events_sse_vercel_ag_ui_and_broadcast() {
         let sse_body = sse_res.text();
         assert!(sse_body.contains("event: text_delta"), "body: {sse_body}");
         assert!(sse_body.contains("Laravel SSE"), "body: {sse_body}");
+
+        // Each event's JSON type matches its name, through the final event...
+        let mut names = Vec::new();
+        for frame in sse_body.trim_end().split("\n\n") {
+            let (name, data) = frame.split_once("\ndata: ").unwrap();
+            let name = name.strip_prefix("event: ").unwrap();
+            let data: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(data["type"], name);
+            names.push(name);
+        }
+        assert_eq!(names.last(), Some(&"stream_end"), "body: {sse_body}");
 
         let vercel_res = app.get("/vercel").await;
         vercel_res.assert_ok();
@@ -2304,41 +2319,59 @@ async fn openai_responses_wire_adapter_and_provider_failover() {
 
 #[tokio::test]
 async fn openai_refusals_keep_their_text_and_skip_structured_output_repair() {
+    let url = "https://api.openai.test/v1";
     let reply = json!({
         "status": "completed",
         "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "I can't help."}]}],
     });
-    let events = [
+    let events = vec![
         json!({"type": "response.refusal.delta", "delta": "I can't"}),
         json!({"type": "response.refusal.delta", "delta": " help."}),
         json!({"type": "response.refusal.done", "refusal": "I can't help."}),
         json!({"type": "response.completed", "response": reply}),
     ];
+    let chat_reply = json!({
+        "choices": [{"message": {"content": null, "refusal": "I can't help."}, "finish_reason": "stop"}],
+    });
+    let chat_events = vec![
+        json!({"choices": [{"delta": {"refusal": "I can't"}}]}),
+        json!({"choices": [{"delta": {"refusal": " help."}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+    ];
+
+    let openai = ProviderTarget::from(OpenAi::with_api_key("key").base_url(url));
+    let chat = OpenAiCompatible::new(url).default_model("llama-3.3").into();
 
     test_app()
         .scope(async || {
-            let http = client::fake()
-                .with(
-                    "https://api.openai.test/v1/responses",
-                    client::sequence()
-                        .push(reply.clone())
-                        .push(events.map(|event| format!("data: {event}\n\n")).concat())
-                        .when_empty(reply),
-                )
-                .prevent_stray_requests();
-            let provider = OpenAi::with_api_key("key").base_url("https://api.openai.test/v1");
-            let prompt = || ai::prompt("Classify this ticket").provider(provider.clone());
+            for (provider, reply, events, raw_reason) in [
+                (openai, reply, events, "completed"),
+                (chat, chat_reply, chat_events, "stop"),
+            ] {
+                let sse: Vec<String> = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                let http = client::fake()
+                    .with(
+                        "https://api.openai.test/v1/*",
+                        client::sequence()
+                            .push(reply.clone())
+                            .push(sse.concat())
+                            .when_empty(reply),
+                    )
+                    .prevent_stray_requests();
+                let prompt = || ai::prompt("Classify this ticket").provider(provider.clone());
 
-            for response in [prompt().await.unwrap(), prompt().stream().finish().await.unwrap()] {
-                assert_eq!(response.text, "I can't help.");
-                assert_eq!(response.finish_reason, ai::FinishReason::ContentFilter);
+                for response in [prompt().await.unwrap(), prompt().stream().finish().await.unwrap()] {
+                    assert_eq!(response.text, "I can't help.");
+                    assert_eq!(response.finish_reason, ai::FinishReason::ContentFilter);
+                    assert_eq!(response.steps[0].raw_finish_reason.as_deref(), Some(raw_reason));
+                }
+
+                let error = prompt().output::<TicketTriage>().await.unwrap_err();
+                let invalid = error.downcast_ref::<ai::InvalidOutput>().unwrap();
+                assert!(invalid.reason.contains("refused"));
+                assert!(invalid.reason.contains("I can't help."));
+                http.assert_sent_count(3);
             }
-
-            let error = prompt().output::<TicketTriage>().await.unwrap_err();
-            let invalid = error.downcast_ref::<ai::InvalidOutput>().unwrap();
-            assert!(invalid.reason.contains("refused"));
-            assert!(invalid.reason.contains("I can't help."));
-            http.assert_sent_count(3);
         })
         .await;
 }
