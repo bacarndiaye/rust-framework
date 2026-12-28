@@ -8,7 +8,7 @@ use laravel::container::Inject;
 use laravel::db::{self, Driver};
 use laravel::queue::Queueable;
 use laravel::queue::{self, Attempt, Batch, BatchId, Callback, Job, callback, job};
-use laravel::testing::{MakesConsoleRequests, RunsJobs, TestCommandResult};
+use laravel::testing::{InteractsWithDatabase, MakesConsoleRequests, RunsJobs, TestCommandResult};
 use laravel::time::ToSpan;
 
 use crate::queue::Records;
@@ -1324,6 +1324,21 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
         .await
         .unwrap();
     assert_eq!(failed, Some(1), "the cancelled batch's failed job is kept");
+}
+
+#[tokio::test]
+async fn retry_all_keeps_the_failed_job_of_a_cancelled_batch() {
+    let directory = crate::support::TempDir::new("queue-batches-retry-all");
+    let app = sqlite(&directory, "database").await;
+    let id = dispatch(&app, queue::batch([item_then("a", "fail")])).await;
+    work(&app, "").await.assert_successful();
+
+    app.command("queue:retry all")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains(&format!("batch `{id}` was cancelled"));
+    app.assert_database_count("failed_jobs", 1).await;
+    app.assert_database_empty("jobs").await;
 }
 
 #[tokio::test]

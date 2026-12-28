@@ -57,12 +57,8 @@ pub async fn retry(id: JobId) -> Result<bool> {
     let Some(job) = failed.find(id).await? else {
         return Ok(false);
     };
-    if let Some(batch) = Payload::decode(&job.payload)?.batch
-        && is_cancelled(batch).await?
-    {
-        return Err(crate::error::fail(format!(
-            "batch `{batch}` was cancelled, so its failed jobs can't be retried"
-        )));
+    if crate::db::callbacks::current().is_some() {
+        retryable_payload(&job.payload).await?;
     }
 
     super::after_commit(move || async move { retry_job(&manager, &failed, &job).await }).await?;
@@ -83,7 +79,7 @@ pub(super) fn retry_job<'a>(
 
 /// Push a failed job's payload back to its queue as though it were just dispatched.
 pub(super) async fn requeue(manager: &QueueManager, connection: &str, queue: &str, payload: &str) -> Result<()> {
-    let mut payload = Payload::decode(payload)?;
+    let mut payload = retryable_payload(payload).await?;
     payload.dispatched_at = unix_now();
     payload.deduplication_id = None;
 
@@ -99,6 +95,19 @@ pub(super) async fn requeue(manager: &QueueManager, connection: &str, queue: &st
         )));
     }
     Ok(())
+}
+
+async fn retryable_payload(payload: &str) -> Result<Payload> {
+    let payload = Payload::decode(payload)?;
+    if let Some(batch) = payload.batch
+        && is_cancelled(batch).await?
+    {
+        return Err(crate::error::fail(format!(
+            "batch `{batch}` was cancelled, so its failed jobs can't be retried"
+        )));
+    }
+
+    Ok(payload)
 }
 
 /// The failure of an operation that needs a failed job when none are kept.
