@@ -435,6 +435,7 @@ async fn run_info(store: &dyn ErasedStore, id: RunId) -> Result<Option<RunInfo>>
 /// Queue a failed run again, keeping completed steps and resetting failed steps' attempts.
 ///
 /// Returns `false` if the run doesn't exist, hasn't failed, or Laravel has purged its data.
+/// It also returns `false` if another run holds its [`unique`](PendingStart::unique) key.
 ///
 /// ```no_run
 /// # async fn example(run_id: laravel::workflow::RunId) -> laravel::Result<()> {

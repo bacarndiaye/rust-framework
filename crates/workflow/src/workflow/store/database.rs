@@ -292,6 +292,7 @@ impl DatabaseStore {
                 finished_at: record.finished_at,
                 leased_until: None::<Timestamp>,
                 lease_token: None::<String>,
+                retry_unique_key: (record.status == Status::Failed && !record.purge).then(|| col("unique_key")),
                 unique_key: None::<String>,
             })
             .await?;
@@ -655,10 +656,15 @@ impl Store for DatabaseStore {
                 error: None::<String>,
                 wake_at: now,
                 finished_at: None::<Timestamp>,
+                unique_key: col("retry_unique_key"),
+                retry_unique_key: None::<String>,
             })
-            .await?;
-        if retried == 0 {
-            return Ok(false);
+            .await;
+        match retried {
+            Ok(0) => return Ok(false),
+            Err(error) if crate::db::is_unique_violation(&error) => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(_) => {}
         }
         self.steps()?
             .filter(col("run_id").eq(key) & col("status").eq(EntryStatus::Failed.as_str()))

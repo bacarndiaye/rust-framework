@@ -265,7 +265,13 @@ impl Retry {
             };
             let id = run.id;
             if !advance::retry(&*store, &run).await? {
-                console.error(format!("workflow run `{id}` hasn't failed, or its data was deleted"));
+                if run.status != Status::Failed {
+                    console.error(format!("workflow run `{id}` hasn't failed"));
+                } else if run.purge {
+                    console.error(format!("the data for workflow run `{id}` was deleted"));
+                } else {
+                    console.error(format!("another workflow run holds the unique key for run `{id}`"));
+                }
                 failing = true;
                 continue;
             }

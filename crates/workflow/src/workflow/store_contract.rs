@@ -255,8 +255,21 @@ pub async fn contract(store: &dyn ErasedStore) {
     assert_eq!(store.create(unique(first)).await.unwrap(), Created::Saved);
     assert_eq!(store.create(unique(second)).await.unwrap(), Created::Existing(first));
     assert_eq!(store.find(second).await.unwrap(), None);
-    assert!(store.cancel(first, None, now).await.unwrap());
+
+    let Claim::Claimed { lease, .. } = store.claim(first, Duration::ZERO).await.unwrap() else {
+        panic!("the first run takes its lease");
+    };
+    let failed = Outcome::Failed {
+        error: "declined".into(),
+    };
+    assert!(store.release(first, &lease, failed, now).await.unwrap());
     assert_eq!(store.create(unique(third)).await.unwrap(), Created::Saved);
+    assert!(!store.retry(first, now).await.unwrap());
+    assert_eq!(store.find(first).await.unwrap().unwrap().status, Status::Failed);
+
+    assert!(store.cancel(third, None, now).await.unwrap());
+    assert!(store.retry(first, now).await.unwrap());
+    assert_eq!(store.create(unique(second)).await.unwrap(), Created::Existing(first));
 
     // A purged run loses its data when it finishes, and can't be retried...
     let purged = RunId::generate();

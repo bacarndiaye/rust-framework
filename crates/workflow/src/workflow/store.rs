@@ -696,10 +696,11 @@ pub trait Store: Send + Sync + 'static {
     /// doesn't exist or has already completed, failed, or been cancelled.
     fn cancel(&self, id: RunId, reason: Option<String>, now: Timestamp) -> impl Future<Output = Result<bool>> + Send;
 
-    /// Mark a failed run [`Status::Pending`] again, due at `now`, without its error and without
-    /// its failed entries.
+    /// Reclaim the run's unique key and mark it [`Status::Pending`] in one operation, due at
+    /// `now`, without its error or failed entries.
     ///
-    /// Returns `false` if the run hasn't failed or has lost its data.
+    /// Return `false` and change nothing if the run hasn't failed, has lost its data, or another
+    /// run holds its key.
     fn retry(&self, id: RunId, now: Timestamp) -> impl Future<Output = Result<bool>> + Send;
 
     /// Return the runs that should have advanced by `now` and haven't.

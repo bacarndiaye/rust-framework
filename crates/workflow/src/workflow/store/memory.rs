@@ -67,20 +67,20 @@ impl State {
         let Some(kept) = self.runs.get_mut(&id) else {
             return;
         };
-        if let Some(key) = kept.unique.take() {
-            self.unique.remove(&key);
+        if let Some(key) = &kept.unique {
+            self.unique.remove(key);
         }
-        let (status, purge) = (kept.run.status, kept.run.purge);
-        if purge {
+        if kept.run.purge {
             for entry in &mut kept.entries {
                 entry.output = None;
                 entry.error = None;
             }
         }
-        self.release_tokens(id);
-        if status != Status::Failed || purge {
+        if kept.run.status != Status::Failed || kept.run.purge {
+            kept.unique = None;
             self.values.retain(|(run, _), _| *run != id);
         }
+        self.release_tokens(id);
     }
 
     /// Whether the `number`th value that the run keeps for the token has arrived.
@@ -304,14 +304,20 @@ impl Store for MemoryStore {
     }
 
     async fn retry(&self, id: RunId, now: Timestamp) -> Result<bool> {
-        let mut state = self.state();
-        let Some(kept) = state
-            .runs
+        let State { runs, unique, .. } = &mut *self.state();
+        let Some(kept) = runs
             .get_mut(&id)
             .filter(|kept| kept.run.status == Status::Failed && !kept.run.purge)
         else {
             return Ok(false);
         };
+        if let Some(key) = &kept.unique {
+            if unique.contains_key(key) {
+                return Ok(false);
+            }
+            unique.insert(key.clone(), id);
+        }
+
         kept.run.status = Status::Pending;
         kept.run.error = None;
         kept.run.wake_at = Some(now);
