@@ -748,6 +748,34 @@ async fn added_providers_log_in_through_the_real_oauth_flow() {
 }
 
 #[tokio::test]
+async fn a_login_can_change_the_callback_url_without_replacing_the_client() {
+    async fn connect() -> laravel::Result<Redirect> {
+        social::provider("gitlab")
+            .redirect_uri("/settings/connections/gitlab/callback")
+            .redirect()
+    }
+
+    async fn connected() -> laravel::Result<String> {
+        Ok(social::user("gitlab").await?.id)
+    }
+
+    let server = oauth_server::start("/oauth/userinfo", json!({ "sub": "1234" })).await;
+    let app = with_gitlab(&server)
+        .with_env("GITLAB_REDIRECT_URI", "/login/gitlab/callback")
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/auth/gitlab/redirect", connect);
+                route.get("/settings/connections/gitlab/callback", connected);
+            });
+        })
+        .create();
+
+    let response = log_in_through(&app, "gitlab").await;
+    response.assert_ok();
+    assert_eq!(response.text(), "1234");
+}
+
+#[tokio::test]
 async fn added_providers_without_credentials_are_not_found() {
     let app = with_gitlab("http://127.0.0.1:9")
         .with_config(|config, _| {
