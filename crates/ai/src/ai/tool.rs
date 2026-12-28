@@ -5,12 +5,13 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+use futures_util::TryFutureExt;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::error::InvalidToolInput;
-use super::message::ContentPart;
+use super::message::{ContentPart, Message};
 use crate::{Error, Result};
 
 /// A tool call requested by the model.
@@ -566,7 +567,24 @@ pub enum FailedToolCallKind {
     InvalidInput,
 }
 
-type ToolHandler<A> = Arc<dyn for<'a> Fn(&'a A, ToolContext, Value) -> BoxFuture<'a, Result<ToolOutput>> + Send + Sync>;
+pub(crate) enum ToolInput {
+    Call(Value),
+    Resume(Vec<Message>, Decisions),
+}
+
+pub(crate) enum ToolOutcome<T> {
+    Complete(T),
+    Paused(PausedAgent),
+}
+
+pub(crate) struct PausedAgent {
+    pub tool_call_id: String,
+    pub messages: Vec<Message>,
+    pub approvals: Vec<PendingApproval>,
+}
+
+type ToolHandler<A> =
+    Arc<dyn for<'a> Fn(&'a A, ToolContext, ToolInput) -> BoxFuture<'a, Result<ToolOutcome<ToolOutput>>> + Send + Sync>;
 type InputValidator = Arc<dyn Fn(&Value) -> Result<()> + Send + Sync>;
 type ApprovalChecker<A> = Arc<dyn Fn(&A, &Value) -> Option<Approval> + Send + Sync>;
 
@@ -649,6 +667,25 @@ impl<A: ?Sized> Tool<A> {
     where
         F: for<'a> Fn(&'a A, ToolContext, Value) -> BoxFuture<'a, Result<ToolOutput>> + Send + Sync + 'static,
     {
+        Self::function(
+            name,
+            description,
+            parameters,
+            Arc::new(move |agent, ctx, input| {
+                let ToolInput::Call(arguments) = input else {
+                    return Box::pin(async { Err(Error::msg("only an agent tool can resume a paused agent")) });
+                };
+                Box::pin(handler(agent, ctx, arguments).map_ok(ToolOutcome::Complete))
+            }),
+        )
+    }
+
+    fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+        handler: ToolHandler<A>,
+    ) -> Self {
         Self {
             kind: ToolKind::Function {
                 name: name.into(),
@@ -656,7 +693,7 @@ impl<A: ?Sized> Tool<A> {
                 parameters,
                 strict: false,
                 sequential: false,
-                handler: Some(Arc::new(handler)),
+                handler: Some(handler),
                 input_validator: None,
                 approval: None,
             },
@@ -830,14 +867,21 @@ impl<A: ?Sized> Tool<A> {
         }
     }
 
-    pub(crate) async fn execute(&self, agent: &A, ctx: ToolContext, input: Value) -> Result<ToolOutput> {
+    pub(crate) async fn execute(
+        &self,
+        agent: &A,
+        ctx: ToolContext,
+        input: ToolInput,
+    ) -> Result<ToolOutcome<ToolOutput>> {
         match &self.kind {
             ToolKind::Function {
                 name,
                 handler: Some(handler),
                 ..
             } => {
-                reject_unparsed_input(name, &input)?;
+                if let ToolInput::Call(arguments) = &input {
+                    reject_unparsed_input(name, arguments)?;
+                }
                 handler(agent, ctx, input).await
             }
             ToolKind::Function {
@@ -1140,13 +1184,14 @@ where
 /// Helper constructors for provider-native tools, sub-agent tools, and similarity search tools.
 pub mod tools_helpers {
     use std::future::Future;
+    use std::sync::Arc;
 
     use serde::Serialize;
     use serde_json::json;
 
     #[cfg(feature = "database")]
     use super::SimilaritySearch;
-    use super::{ProviderTool, Tool, ToolOutput};
+    use super::{PausedAgent, ProviderTool, Tool, ToolInput, ToolOutcome, ToolOutput};
     use crate::Result;
     use crate::ai::agent::Agent;
 
@@ -1198,22 +1243,33 @@ pub mod tools_helpers {
             "additionalProperties": false
         });
 
-        Tool::dynamic(name, description, schema, move |_ctx, input| {
-            let child = build();
-            async move {
-                let prompt = input
-                    .get("prompt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let response = child.prompt(prompt).await?;
-                let value = serde_json::to_value(&response.output)?;
-                Ok(match value {
-                    serde_json::Value::String(text) => ToolOutput::Text(text),
-                    other => ToolOutput::Json(other),
+        Tool::function(
+            name,
+            description,
+            schema,
+            Arc::new(move |_agent, ctx, input| {
+                let child = build();
+                Box::pin(async move {
+                    let response = match input {
+                        ToolInput::Call(args) => child.prompt(args["prompt"].as_str().unwrap_or_default()).await?,
+                        ToolInput::Resume(messages, decisions) => child.resume_approvals(messages, decisions).await?,
+                    };
+                    if response.is_awaiting_approval() {
+                        return Ok(ToolOutcome::Paused(PausedAgent {
+                            tool_call_id: ctx.tool_call_id,
+                            messages: response.messages,
+                            approvals: response.pending_approvals,
+                        }));
+                    }
+
+                    let value = serde_json::to_value(&response.output)?;
+                    Ok(ToolOutcome::Complete(match value {
+                        serde_json::Value::String(text) => ToolOutput::Text(text),
+                        other => ToolOutput::Json(other),
+                    }))
                 })
-            }
-        })
+            }),
+        )
     }
 
     /// Search a model's vector column, such as `Document::embedding`. The tool omits that

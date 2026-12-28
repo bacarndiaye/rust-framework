@@ -1,5 +1,6 @@
 //! Messages, multimodal content parts, attachments, token usage, finish reasons, and citations.
 
+use std::collections::BTreeMap;
 use std::ops::Add;
 use std::path::Path;
 
@@ -280,6 +281,15 @@ pub enum ContentPart {
     ToolCall(ToolCall),
     /// A tool result returned to the model.
     ToolResult(ToolResult),
+    /// A delegated agent waiting for approval. Only the completed result goes to the parent model.
+    AgentPause {
+        /// The parent's call to the agent tool.
+        tool_call_id: String,
+        /// The child agent's history at the pause.
+        messages: Vec<Message>,
+        /// Each parent approval ID mapped to the corresponding child approval ID.
+        approval_ids: BTreeMap<String, String>,
+    },
     /// A tool call waiting for human approval.
     ToolApprovalRequest {
         /// Tool call ID awaiting approval.

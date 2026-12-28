@@ -807,6 +807,59 @@ impl Agent for RefundAgent {
 }
 
 #[tokio::test]
+async fn a_sub_agent_pauses_and_resumes_with_its_parent() -> Result<()> {
+    test_app()
+        .scope(async || {
+            let refunded = Arc::new(Mutex::new(Vec::new()));
+            let tools = || {
+                let refunded = Arc::clone(&refunded);
+                ai::tools![ai::tools::agent("billing", "Handle refunds.", move || {
+                    RefundAgent {
+                        threshold_cents: 0,
+                        refunded: Arc::clone(&refunded),
+                    }
+                })]
+            };
+            let refund = Reply::call("issue_refund", json!({ "order_id": 42, "amount_cents": 12_000 }));
+            let _fake = ai::fake()
+                .script::<SupportAgent>([Reply::call("billing", json!({ "prompt": "Refund order 42" }))])
+                .reply::<SupportAgent>("Done.")
+                .script::<RefundAgent>([refund.clone()])
+                .script::<RefundAgent>([refund])
+                .reply::<RefundAgent>("Refunded once.");
+
+            let paused = SupportAgent::default().prompt("Refund order 42").tools(tools()).await?;
+            assert!(paused.is_awaiting_approval());
+            assert!(paused.steps[0].tool_results.is_empty());
+            assert_eq!(paused.pending_approvals[0].tool, "issue_refund");
+            assert!(refunded.lock().unwrap().is_empty());
+
+            let first = &paused.pending_approvals[0].id;
+            let edited = Decisions::edit(first, json!({ "order_id": 42, "amount_cents": 5_000 }));
+            let again = SupportAgent::default()
+                .resume_approvals(paused.messages, edited)
+                .tools(tools())
+                .await?;
+            assert!(again.is_awaiting_approval());
+            assert_ne!(&again.pending_approvals[0].id, first);
+
+            let rejected = Decisions::reject(&again.pending_approvals[0].id, "Duplicate refund.");
+            let done = SupportAgent::default()
+                .resume_approvals(again.messages, rejected)
+                .tools(tools())
+                .await?;
+            assert_eq!(*refunded.lock().unwrap(), [(42, 5_000)]);
+            assert_eq!(done.output, "Done.");
+            let results: Vec<_> = done.messages.iter().flat_map(Message::tool_results_iter).collect();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, paused.steps[0].tool_calls[0].id);
+            assert_eq!(results[0].output, ToolOutput::Text("Refunded once.".into()));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn tool_approvals_pause_edit_reject_and_mismatch() {
     let app = test_app();
     app.scope(async || {
