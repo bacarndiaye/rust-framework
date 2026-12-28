@@ -1,13 +1,18 @@
-//! The request, command, or job that is running, and its Laravel Cloud trace ID.
+//! The request, command, job, or scheduled task that is running, and its Laravel Cloud trace ID.
 
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 
 use super::{Context, Internals as _};
 
-/// The command or job that a context runs. Empty for a request, and for a job that runs inside the
-/// work that dispatched it, which counts as part of that work.
+/// The command, job, or scheduled task that a context runs. Empty for a request, and for a job that
+/// runs inside the work that dispatched it, which counts as part of that work.
 #[derive(Debug, Default)]
 pub struct Running(pub OnceLock<Arc<Execution>>);
 
@@ -33,6 +38,21 @@ pub enum Execution {
         attempt: u32,
         attempt_id: String,
     },
+    ScheduledTask(ScheduledTask),
+}
+
+/// The scheduler passes this as JSON to the process it starts for the task.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    pub cloud_trace_id: String,
+    pub started_at: Timestamp,
+    pub name: String,
+    pub cron: String,
+    pub repeat_seconds: Option<u8>,
+    pub without_overlapping: bool,
+    pub on_one_runner: bool,
+    #[serde(skip)]
+    pub command_reported: AtomicBool,
 }
 
 impl Execution {
@@ -52,7 +72,51 @@ impl Execution {
     pub fn cloud_trace_id(&self) -> Option<&str> {
         match self {
             Self::Request(context) => context.request()?.cloud_request_id(),
-            Self::Command { cloud_trace_id, .. } | Self::Job { cloud_trace_id, .. } => Some(cloud_trace_id),
+            Self::Command { cloud_trace_id, .. }
+            | Self::Job { cloud_trace_id, .. }
+            | Self::ScheduledTask(ScheduledTask { cloud_trace_id, .. }) => Some(cloud_trace_id),
+        }
+    }
+}
+
+const TASK_ENV: &str = "__LARAVEL_SCHEDULED_TASK";
+
+/// Names a file that the command's process writes to once it reports its error. The exit status
+/// can't say so, because a command may also return a failing status without an error.
+const REPORTED_ENV: &str = "__LARAVEL_SCHEDULED_TASK_REPORTED";
+
+impl ScheduledTask {
+    /// The task comes from the environment, except in tests, which run a scheduled command inside the
+    /// scheduler's process.
+    pub fn continue_in(context: &Context) {
+        if context.config().cloud.error_monitoring.is_none() {
+            return;
+        }
+
+        let task = Execution::enclosing()
+            .filter(|execution| matches!(**execution, Execution::ScheduledTask(_)))
+            .or_else(|| {
+                let task = serde_json::from_str(&std::env::var(TASK_ENV).ok()?).ok()?;
+                Some(Arc::new(Execution::ScheduledTask(task)))
+            });
+        if let Some(task) = task {
+            let _ = context.local::<Running>().0.set(task);
+        }
+    }
+
+    pub fn env(&self, reported: Option<&Path>) -> Vec<(&'static str, OsString)> {
+        let task = serde_json::to_string(self).expect("a scheduled task serializes");
+        let reported = reported.map(|path| (REPORTED_ENV, path.into()));
+
+        std::iter::once((TASK_ENV, task.into())).chain(reported).collect()
+    }
+
+    pub fn mark_command_reported(&self) {
+        self.command_reported.store(true, Ordering::Relaxed);
+        if let Some(path) = std::env::var_os(REPORTED_ENV) {
+            // Unlike `fs::write`, this doesn't recreate a file that the scheduler has deleted...
+            let file = std::fs::OpenOptions::new().write(true).open(path);
+            let _ = file.and_then(|mut file| file.write_all(b"1"));
         }
     }
 }
