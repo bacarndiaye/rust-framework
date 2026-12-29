@@ -7,6 +7,7 @@
     - [JavaScript and Inertia](#javascript-and-inertia)
 - [Excluding URIs from protection](#excluding-uris-from-protection)
 - [Accepting requests from subdomains](#accepting-requests-from-subdomains)
+- [Routes without a session](#routes-without-a-session)
 
 <a name="introduction"></a>
 ## Introduction
@@ -122,3 +123,33 @@ use laravel::http::middleware::PreventRequestForgery;
     middleware.replace(PreventRequestForgery::new().allow_same_site());
 })
 ```
+
+<a name="routes-without-a-session"></a>
+## Routes without a session
+
+The `web` group starts a [session](session.md), which adds a cookie to every response. A public page that should be the same for every visitor, such as a contact form that a CDN caches, can't use that group. Its routes still need protection, so register them outside the `web` group with `routing.routes` (see [the default route files](routing.md#the-default-route-files)) and give them `PreventRequestForgery` with `origin_only`. This mode checks the request's origin and never reads the session:
+
+```rust
+use laravel::http::middleware::PreventRequestForgery;
+
+route
+    .middleware(PreventRequestForgery::new().origin_only())
+    .group(|route| {
+        route.get("/contact", contact::create);
+        route.post("/contact", contact::store);
+    });
+```
+
+The middleware reads the `Sec-Fetch-Site` header when the browser sends it, and it ignores the `Origin` header in that case. Browsers don't send `Sec-Fetch-Site` over plain HTTP. Without it, the middleware accepts the request only when its `Origin` header is exactly the request's own origin, written the way browsers write it: `https://example.com` for a request to `https://example.com`. The check is strict. A missing, `null`, duplicated, or differently written `Origin` gets a `403` response, including uppercase letters, an explicit default port such as `:443` on `https`, or a trailing slash.
+
+Because the check reads the request's own origin, the middleware has to see the address your visitors used:
+
+- **Behind a reverse proxy**, [trust the proxy](middleware.md#trusting-proxies) so the proxy's `X-Forwarded-Host` (or `Host`) and `X-Forwarded-Proto` headers are used. The proxy must pass the original host and port, and the original scheme. Otherwise the origin differs from the browser's `Origin` and the form is refused.
+- **Keep [trusted hosts](middleware.md#trusting-hosts) configured** for your domains. Over plain HTTP, a page on a domain that DNS rebinding points at your server sends a `Host` and an `Origin` that match each other, so the `Origin` check alone can't tell it apart from your own page. Trusted hosts refuse that `Host`.
+
+Forms on these routes differ from forms in the `web` group in two ways:
+
+- Leave out `csrf_field()`. It needs a session, so it fails on a route without one.
+- A validation error responds with `422` and the error messages, instead of redirecting back to the form with the errors, because a redirect back needs a session.
+
+This mode never checks a CSRF token and doesn't set the `XSRF-TOKEN` cookie.
