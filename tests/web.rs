@@ -1,5 +1,6 @@
 use crate::support::received_cookie;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -1089,6 +1090,129 @@ async fn origin_only_protection_rejects_cross_site_requests_and_sets_no_token() 
         .assert_header_missing("x-csrf-error");
     app.post("/echo").await.assert_ok();
     assert!(app.get("/show").await.cookie("XSRF-TOKEN").is_none());
+}
+
+/// Routes outside every middleware group, so they have no session. `trusted` lists the proxies that
+/// the application trusts.
+fn contact_app(forgery: PreventRequestForgery, trusted: &'static [&'static str]) -> Application {
+    Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| configure(config, Driver::Memory))
+        .with_routing(move |routing, _| {
+            routing.routes(move |route| {
+                route.middleware(forgery).group(|route| {
+                    route.get("/contact", || async { "form" });
+                    route.post("/contact", || async { "stored" });
+                });
+            });
+        })
+        .with_middleware(move |middleware, _| {
+            if !trusted.is_empty() {
+                middleware.trust_proxies(trusted);
+            }
+        })
+        .create()
+}
+
+/// Sends a `POST /contact` straight to the router, so the test controls every header. The test
+/// client always adds `Sec-Fetch-Site`, and this lets a test leave it out. `peer` is the address the
+/// connection came from. Returns the response's status.
+async fn send_contact(app: Application, headers: &[(&str, &str)], peer: Option<SocketAddr>) -> u16 {
+    let mut builder = http::Request::post("/contact").header("host", "localhost");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(laravel::axum::body::Body::empty()).unwrap();
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(laravel::axum::extract::ConnectInfo(peer));
+    }
+
+    tower::ServiceExt::oneshot(app.into_router(), request)
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn origin_only_routes_run_without_a_session() {
+    let app = contact_app(PreventRequestForgery::new().origin_only(), &[]);
+
+    let page = app.get("/contact").await;
+    page.assert_ok().assert_see("form");
+    assert!(page.cookie("XSRF-TOKEN").is_none());
+
+    app.post("/contact").await.assert_ok().assert_see("stored");
+    app.post("/contact")
+        .header("sec-fetch-site", "cross-site")
+        .await
+        .assert_forbidden()
+        .assert_header_missing("x-csrf-error");
+    app.post("/contact")
+        .header("sec-fetch-site", "same-site")
+        .await
+        .assert_forbidden();
+    // A present Sec-Fetch-Site decides alone, so it ignores a foreign Origin.
+    app.post("/contact")
+        .header("sec-fetch-site", "same-origin")
+        .header("origin", "http://evil.test")
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn origin_only_without_sec_fetch_site_compares_the_origin() {
+    let app = || contact_app(PreventRequestForgery::new().origin_only(), &[]);
+
+    assert_eq!(send_contact(app(), &[("origin", "http://localhost")], None).await, 200);
+    assert_eq!(send_contact(app(), &[], None).await, 403);
+    assert_eq!(send_contact(app(), &[("origin", "null")], None).await, 403);
+    assert_eq!(send_contact(app(), &[("origin", "http://evil.test")], None).await, 403);
+    assert_eq!(
+        send_contact(
+            app(),
+            &[("origin", "http://localhost"), ("origin", "http://localhost")],
+            None
+        )
+        .await,
+        403
+    );
+}
+
+#[tokio::test]
+async fn origin_only_reads_forwarded_headers_only_from_trusted_proxies() {
+    let forwarded = [("origin", "https://localhost"), ("x-forwarded-proto", "https")];
+    let app = || contact_app(PreventRequestForgery::new().origin_only(), &["10.0.0.1"]);
+
+    assert_eq!(
+        send_contact(app(), &forwarded, Some("10.0.0.1:4000".parse().unwrap())).await,
+        200
+    );
+    assert_eq!(
+        send_contact(app(), &forwarded, Some("203.0.113.9:4000".parse().unwrap())).await,
+        403
+    );
+    assert_eq!(send_contact(app(), &forwarded, None).await, 403);
+}
+
+#[tokio::test]
+async fn excepted_routes_run_without_a_session_or_origin_check() {
+    let app = contact_app(PreventRequestForgery::new().origin_only().except(["contact"]), &[]);
+
+    app.post("/contact")
+        .header("sec-fetch-site", "cross-site")
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn token_mode_routes_still_need_a_session() {
+    let app = contact_app(PreventRequestForgery::new(), &[]);
+
+    app.get("/contact").await.assert_internal_server_error();
+    app.post("/contact").await.assert_internal_server_error();
 }
 
 #[tokio::test]
